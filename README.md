@@ -101,15 +101,31 @@ Fetchly/
 
 ## ⚙️ Installation
 
-### Run Locally
+### ## Installation & Setup
 
-1. Clone or download this repository.
-2. Open Google Chrome.
-3. Navigate to `chrome://extensions/`.
-4. Enable **Developer mode**.
-5. Click **Load unpacked**.
-6. Select the Fetchly project directory.
-7. Pin Fetchly to the Chrome toolbar.
+1. **Clone the repository:**
+
+   ```bash
+   git clone https://github.com/Srijit-stack/FETCHLY.git
+   ```
+
+2. **Navigate to the project directory:**
+
+   ```bash
+   cd FETCHLY
+   ```
+
+3. **Load Fetchly into Google Chrome:**
+   - Open `chrome://extensions/` in your Chrome browser.
+   - Enable **Developer mode** in the top-right corner.
+   - Click **Load unpacked**.
+   - Select the cloned `FETCHLY` project folder.
+   - Fetchly will now appear in your Chrome extensions.
+
+4. **Start using Fetchly:**
+   - Pin Fetchly to your Chrome toolbar for easy access.
+   - Open the extension popup to access download controls.
+   - Choose between **Fixed** and **SAFA (Smart Adaptive Fragment Allocation)** modes.
 
 ## 🧪 Project Testing
 
