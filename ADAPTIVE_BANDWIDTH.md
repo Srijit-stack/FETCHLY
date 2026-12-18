@@ -1,7 +1,9 @@
 # Adaptive Bandwidth Detection Implementation
 
 ## Overview
-This document describes the adaptive bandwidth detection system implemented in Fragment Flow that dynamically optimizes thread count and chunk size based on real-time network conditions.
+This document describes the adaptive bandwidth detection utilities (`BandwidthDetector` and `DynamicChunkOptimizer`) in Fetchly, which measure download throughput and determine initial chunk size and bounded worker counts.
+
+> **Note on Current Architecture:** Runtime thread-count resizing (`rebalanceThreadCount`) is intentionally disabled so each job uses a fixed bounded worker pool. Dynamic adaptation during active downloads is handled by **SAFA (Smart Adaptive Fragment Allocation)** in `background.js`, which reallocates unstarted chunks across workers using per-worker EMA throughput.
 
 ## Features Implemented
 
@@ -261,5 +263,5 @@ Example test scenario:
 ---
 
 **Implementation Date:** March 2024
-**Author:** Fragment Flow Development Team
+**Author:** Fetchly Development Team
 **Version:** 1.0

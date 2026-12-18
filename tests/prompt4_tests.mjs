@@ -1,4 +1,4 @@
-// Real Chromium test suite for Fragment Flow Prompt 4 + Prompt 1-3 regressions.
+// Real Chromium test suite for Fetchly Prompt 4 + Prompt 1-3 regressions.
 // Uses real IndexedDB, Blob, URL.createObjectURL, WebCrypto, and fetch,
 // while mocking Chrome Extension APIs (chrome.downloads, chrome.offscreen, chrome.runtime, chrome.windows).
 

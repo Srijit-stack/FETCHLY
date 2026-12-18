@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Fragment Flow: Multithreaded Downloader",
+  "name": "Fetchly",
   "version": "1.0",
-  "description": "An IDM-like manager using parallel processing to reduce system lag.",
+  "description": "Fetchly is a smart Chrome extension that accelerates downloads using parallel connections, adaptive chunk allocation, and fault-tolerant recovery.",
   "permissions": [
     "downloads",
     "storage",

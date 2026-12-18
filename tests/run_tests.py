@@ -11,7 +11,28 @@ import threading
 from range_test_server import start_range_server
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+
+
+def resolve_chrome_path():
+    env_path = os.environ.get("CHROME_PATH")
+    if env_path and os.path.exists(env_path):
+        return env_path
+
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+        shutil.which("chrome"),
+        shutil.which("google-chrome"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+
+
+CHROME_PATH = resolve_chrome_path()
 
 done_event = threading.Event()
 test_payload = {}

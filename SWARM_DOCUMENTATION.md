@@ -1,8 +1,10 @@
-# Fragment Flow: P2P Swarm Networking
+# Fetchly: P2P Swarm Networking
+
+> **Current Status (MV3 Isolation):** P2P Swarm (`swarm.js`) relies on WebRTC APIs unavailable inside Manifest V3 `ServiceWorkerGlobalScope`. In the current Fetchly build, Swarm is intentionally isolated and disabled (`swarmEnabled = false` in `background.js`), and the popup reports `P2P Swarm: Unavailable`. Core parallel HTTP Range downloads operate independently of Swarm.
 
 ## Overview
 
-Fragment Flow now includes a **decentralized P2P Swarm system** that enables peer-to-peer chunk sharing across multiple browsers on the same local network. This is similar to BitTorrent protocol but implemented entirely within browser extensions using WebRTC.
+Fetchly includes an isolated **P2P Swarm prototype** (`swarm.js`) designed for peer-to-peer chunk sharing across browsers using WebRTC.
 
 ## Key Features
 
@@ -83,7 +85,7 @@ Messages exchanged between peers:
 - Total bandwidth: 5 × 4GB = 20GB
 - Server load: HIGH
 
-**With Fragment Flow Swarm:**
+**With Fetchly Swarm:**
 
 | Student | Chunks | Source | Local Cache |
 |---------|--------|--------|------------|

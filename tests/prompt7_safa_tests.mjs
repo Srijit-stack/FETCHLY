@@ -58,7 +58,7 @@ function createPopupRoot() {
     mount.innerHTML = `
       <header class="app-header">
         <div class="brand-group">
-          <h1 class="brand-title">Fragment Flow</h1>
+          <h1 class="brand-title">Fetchly</h1>
           <span class="brand-subtitle">Parallel Range Downloader</span>
         </div>
         <div class="header-meta">

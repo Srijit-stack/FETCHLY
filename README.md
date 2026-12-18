@@ -10,14 +10,16 @@ The goal is to make downloads faster, more reliable, and more resilient to inter
 ## ✨ Key Features
 
 - **Parallel Downloads:** Splits supported files into multiple byte ranges and downloads them concurrently.
-- **HTTP Range Validation:** Checks server support for partial content before intercepting a download.
-- **Worker Management:** Manages independent workers for each download.
-- **Pause & Resume:** Pauses downloads and resumes unfinished portions.
-- **Retry Mechanism:** Retries failed chunks with bounded retry attempts.
-- **Fault-Tolerant Recovery:** Uses persistent storage to recover download progress after service-worker interruptions or browser restarts.
-- **Persistent Storage:** Stores download metadata and chunk data using IndexedDB.
-- **Integrity Validation:** Validates chunk sizes, ordering, and file reconstruction before export.
-- **Safe File Export:** Uses Chrome's download capabilities to save reconstructed files.
+- **Adaptive Scheduling (SAFA):** Supports both **Fixed** FIFO scheduling and **SAFA** (Smart Adaptive Fragment Allocation) using per-worker EMA throughput to dynamically assign remaining unstarted chunks.
+- **HTTP Range Validation:** Checks server support for partial content (`206 Partial Content`, `Content-Range`, `ETag` / `Last-Modified` validators) before intercepting a download.
+- **Worker Management:** Manages independent, bounded workers for each download.
+- **Pause & Resume:** Pauses downloads, flushes verified partial progress, and resumes unfinished portions safely.
+- **Retry Mechanism:** Retries failed chunks with bounded exponential backoff and immediate completion wakeup when peers finish all work.
+- **Fault-Tolerant Recovery:** Uses persistent IndexedDB storage to recover download progress after service-worker interruptions or browser restarts.
+- **Memory-Efficient Offscreen Reconstruction:** Reassembles ordered chunk Blobs inside an MV3 offscreen document using Object URLs (without Base64 encoding).
+- **Integrity Validation:** Validates chunk sizes, byte coverage, ordering, and SHA-256 verification before export.
+- **Safe File Export:** Exports reconstructed files via `chrome.downloads.download` and retains IndexedDB chunks until export completion is confirmed.
+- **Swarm Isolation:** P2P Swarm code (`swarm.js`) is isolated/disabled in MV3 service worker mode so core HTTP Range downloads remain reliable.
 
 ## 🧠 How It Works
 
@@ -68,13 +70,14 @@ The goal is to make downloads faster, more reliable, and more resilient to inter
 
 | Technology | Purpose |
 |---|---|
-| JavaScript | Core extension logic |
-| Chrome Extension Manifest V3 | Browser extension architecture |
-| Chrome Downloads API | Download interception and export |
-| Fetch API | HTTP Range requests |
-| IndexedDB | Persistent chunk and job storage |
-| Chrome Storage API | Lightweight job metadata and checkpoints |
-| HTML & CSS | Extension interface |
+| JavaScript (ES Modules) | Core extension logic |
+| Chrome Extension Manifest V3 | Service worker and offscreen document architecture |
+| Chrome Downloads API | Download interception and safe file export |
+| Chrome Offscreen API | Memory-efficient Blob reconstruction into Object URLs |
+| Fetch API | HTTP Range requests and stream reading |
+| IndexedDB | Persistent chunk Blob and job metadata storage |
+| Chrome Windows / Action API | Popup UI management |
+| HTML & CSS | Extension popup interface |
 
 ## 📁 Project Structure
 
@@ -86,14 +89,15 @@ Fetchly/
 ├── popup.html
 ├── popup.js
 ├── popup.css
+├── offscreen.html
+├── offscreen.js
 ├── swarm.js
-│
+├── ADAPTIVE_BANDWIDTH.md
+├── SWARM_DOCUMENTATION.md
 ├── icons/
-│
+├── tests/
 └── README.md
 ```
-
-*The structure above represents the main expected extension files; update it to match the final repository.*
 
 ## ⚙️ Installation
 
@@ -127,19 +131,20 @@ Mocked tests and browser-based tests are distinguished during validation. Live s
 - [x] HTTP Range validation and safe download interception.
 - [x] Worker lifecycle and concurrent download management.
 - [x] IndexedDB persistence and recovery.
-- [ ] Memory-efficient file reconstruction and safe export.
-- [ ] Popup interface improvements and Swarm isolation.
-- [ ] Full regression and live HTTP Range testing.
-- [ ] SAFA — Smart Adaptive Fragment Allocation.
-- [ ] Performance benchmarking: fixed versus adaptive allocation.
+- [x] Memory-efficient offscreen file reconstruction, SHA-256 verification, and safe export.
+- [x] Multi-download popup interface and Swarm isolation.
+- [x] Automated Chromium regression and live HTTP Range test suite.
+- [x] SAFA — Smart Adaptive Fragment Allocation (`fixed` and `safa` scheduling modes).
+- [x] Fixed versus SAFA reproducible benchmark harness.
 
-## 💡 Future Innovation: SAFA
+## 💡 Smart Adaptive Fragment Allocation (SAFA)
 
-**Smart Adaptive Fragment Allocation (SAFA)** is a planned enhancement intended to improve download efficiency.
+Fetchly supports two per-job scheduling modes selectable from the popup UI (`Mode: Fixed` vs. `Mode: SAFA Adaptive`):
 
-Instead of assigning all download chunks using a fixed allocation strategy, SAFA will monitor worker throughput and dynamically distribute remaining unassigned chunks according to worker performance.
+- **Fixed Mode (Default):** Workers pull remaining unstarted chunks sequentially from a shared FIFO queue.
+- **SAFA Mode:** Tracks per-worker Exponential Moving Average (EMA) throughput (`alpha = 0.3`) over streaming byte samples and dynamically redistributes remaining unstarted chunks proportionally to worker speed while respecting minimum/maximum share bounds and never modifying active in-flight chunk boundaries.
 
-The objective is to improve resource utilization and reduce overall download completion time.
+When a worker encounters transient network failures and enters exponential backoff, peer workers continue completing remaining chunks and wake sleeping workers immediately once all chunks are done.
 
 ## 🎯 Project Objective
 

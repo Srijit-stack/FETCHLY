@@ -1,4 +1,4 @@
-// Real Chromium test suite for Fragment Flow Prompt 5 (Multi-Download Popup UI + Swarm Isolation).
+// Real Chromium test suite for Fetchly Prompt 5 (Multi-Download Popup UI + Swarm Isolation).
 // Uses real DOM rendering, IndexedDB, Blob, URL.createObjectURL, WebCrypto, and fetch,
 // while mocking Chrome Extension APIs (chrome.downloads, chrome.offscreen, chrome.runtime, chrome.windows).
 
@@ -46,7 +46,7 @@ function createPopupRoot(doc = document) {
     mount.innerHTML = `
       <header class="app-header">
         <div class="brand-group">
-          <h1 class="brand-title">Fragment Flow</h1>
+          <h1 class="brand-title">Fetchly</h1>
           <span class="brand-subtitle">Parallel Range Downloader</span>
         </div>
         <div class="header-meta">

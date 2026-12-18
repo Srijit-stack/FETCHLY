@@ -251,7 +251,7 @@ export function initPopup(doc = document) {
         };
     }
 
-    function renderJobCard(job) {
+    function renderJobCard(job, { skipVisibilityUpdate = false } = {}) {
         if (!job || typeof job.downloadId !== "string" || !job.downloadId || !downloadsListEl) return;
 
         // Remove stopped jobs once user explicitly stopped them or keep? Keep only non-stopped unless explicitly present
@@ -343,28 +343,50 @@ export function initPopup(doc = document) {
         }
 
         const workersList = Array.isArray(safa.workers) ? safa.workers : [];
-        refs.safaWorkersEl.replaceChildren();
         if (workersList.length === 0) {
-            const emptyRow = doc.createElement("div");
-            emptyRow.className = "safa-worker-row";
-            emptyRow.textContent = "Workers: --";
-            refs.safaWorkersEl.appendChild(emptyRow);
+            if (refs.safaWorkersEl.childElementCount !== 1 || refs.safaWorkersEl.firstElementChild?.dataset?.empty !== "1") {
+                const emptyRow = doc.createElement("div");
+                emptyRow.className = "safa-worker-row";
+                emptyRow.dataset.empty = "1";
+                emptyRow.textContent = "Workers: --";
+                refs.safaWorkersEl.replaceChildren(emptyRow);
+            }
         } else {
-            for (const w of workersList) {
-                const row = doc.createElement("div");
-                row.className = "safa-worker-row";
-                const left = doc.createElement("span");
-                left.textContent = `W${w.id} (${w.status || "idle"})`;
-                const right = doc.createElement("span");
+            if (refs.safaWorkersEl.firstElementChild?.dataset?.empty === "1") {
+                refs.safaWorkersEl.replaceChildren();
+            }
+            while (refs.safaWorkersEl.childElementCount > workersList.length) {
+                refs.safaWorkersEl.lastElementChild.remove();
+            }
+            for (let i = 0; i < workersList.length; i++) {
+                const w = workersList[i];
+                let row = refs.safaWorkersEl.children[i];
+                if (!row) {
+                    row = doc.createElement("div");
+                    row.className = "safa-worker-row";
+                    const left = doc.createElement("span");
+                    const right = doc.createElement("span");
+                    row.append(left, right);
+                    refs.safaWorkersEl.appendChild(row);
+                }
+                const left = row.children[0];
+                const right = row.children[1];
+                const leftText = `W${w.id} (${w.status || "idle"})`;
+                if (left.textContent !== leftText) {
+                    left.textContent = leftText;
+                }
                 const currStr = Number.isFinite(w.throughputBps) && w.throughputBps > 0 ? `${formatBytes(w.throughputBps)}/s` : "--";
                 const emaStr = Number.isFinite(w.emaThroughputBps) && w.emaThroughputBps > 0 ? `${formatBytes(w.emaThroughputBps)}/s` : "--";
-                right.textContent = `${currStr} | EMA: ${emaStr}`;
-                row.append(left, right);
-                refs.safaWorkersEl.appendChild(row);
+                const rightText = `${currStr} | EMA: ${emaStr}`;
+                if (right.textContent !== rightText) {
+                    right.textContent = rightText;
+                }
             }
         }
 
-        updateVisibilityStates();
+        if (!skipVisibilityUpdate) {
+            updateVisibilityStates();
+        }
     }
 
     function removeMissingCards(validIds) {
@@ -450,7 +472,7 @@ export function initPopup(doc = document) {
 
         // Render oldest-to-newest with prepend so newest stays on top
         for (let i = visibleJobs.length - 1; i >= 0; i--) {
-            renderJobCard(visibleJobs[i]);
+            renderJobCard(visibleJobs[i], { skipVisibilityUpdate: true });
         }
         updateVisibilityStates();
         return res;
@@ -558,7 +580,7 @@ export function initPopup(doc = document) {
                     canPause: false,
                     canResume: false,
                     canStop: true,
-                    canRetryExport: prev.remainingChunksCount === 0
+                    canRetryExport: typeof prev.canRetryExport === "boolean" ? prev.canRetryExport : (prev.remainingChunksCount === 0)
                 });
             }
         }
