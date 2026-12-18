@@ -1,27 +1,415 @@
-// ==================== IMPORT MODULES ====================
-// Import P2P Swarm module for peer-to-peer chunk sharing
-import('./swarm.js').then(() => {
-    console.log('[System] Swarm module loaded successfully');
-}).catch(err => {
-    console.warn('[System] Failed to load swarm module:', err);
-    // Continue without swarm if loading fails
-    swarmEnabled = false;
-});
+// ==================== SWARM ISOLATION (MV3 SERVICE WORKER) ====================
+// P2P Swarm (swarm.js) relies on dynamic import() and WebRTC APIs unavailable in
+// MV3 ServiceWorkerGlobalScope. Keep swarm.js in the repo but isolate/disable it
+// safely so core HTTP Range parallel downloads remain unaffected.
+const swarmEnabled = false;
+
+function getSwarmAvailability() {
+    return {
+        swarmEnabled: false,
+        available: false,
+        status: "unavailable",
+        reason: "P2P Swarm is unavailable in MV3 service worker mode",
+        connectedPeers: 0,
+        localChunks: 0,
+        totalChunksInSwarm: 0
+    };
+}
 
 const downloadJobs = new Map();
 const probingDownloadIds = new Set();
 const exportDownloadMap = new Map();
+const exportLocks = new Map();
+const retryLocks = new Map();
+const pendingExportStateEvents = new Map();
 let activeJobId = null;
 let jobSequence = 0;
+let offscreenCreatingPromise = null;
 
 const MAX_CHUNK_RETRIES = 5;
 const REQUEST_TIMEOUT_MS = 30000;
 const PARTIAL_FLUSH_INTERVAL_MS = 2000;
 const PARTIAL_FLUSH_MIN_BYTES = 256 * 1024;
+const OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
+const HASH_SLICE_BYTES = 1024 * 1024;
+const MAX_AUTO_SHA256_BYTES = 256 * 1024 * 1024;
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-let swarmEnabled = true; // Enable P2P swarm by default
+// ==================== SAFA CONFIGURATION ====================
+const SCHEDULING_MODE_FIXED = "fixed";
+const SCHEDULING_MODE_SAFA = "safa";
+const SAFA_DEFAULT_ALPHA = 0.3;
+const SAFA_MIN_SAMPLE_MS = 120;
+const SAFA_MIN_SAMPLE_BYTES = 16 * 1024;
+const SAFA_REBALANCE_COOLDOWN_MS = 350;
+const SAFA_MIN_DELTA_RATIO = 0.12;
+const SAFA_MIN_ASSIGNED_PER_WORKER = 1;
+const SAFA_MAX_SHARE_RATIO = 0.70;
+
+let defaultSchedulingMode = SCHEDULING_MODE_FIXED;
+
+function normalizeSchedulingMode(mode) {
+    return mode === SCHEDULING_MODE_SAFA ? SCHEDULING_MODE_SAFA : SCHEDULING_MODE_FIXED;
+}
+
+function setDefaultSchedulingMode(mode) {
+    defaultSchedulingMode = normalizeSchedulingMode(mode);
+    return defaultSchedulingMode;
+}
+
+function getDefaultSchedulingMode() {
+    return defaultSchedulingMode;
+}
+
+function createSafaState(alpha = SAFA_DEFAULT_ALPHA) {
+    const validAlpha = Number.isFinite(alpha) && alpha > 0 && alpha <= 1 ? alpha : SAFA_DEFAULT_ALPHA;
+    return {
+        alpha: validAlpha,
+        workers: new Map(),
+        lastRebalanceTime: 0,
+        rebalanceCount: 0,
+        schedulingOverheadMs: 0,
+        lastShares: {},
+        lastAllocationSummary: null
+    };
+}
+
+function ensureSafaWorkerMetric(job, workerId) {
+    if (!job.safaState) {
+        job.safaState = createSafaState();
+    }
+    let metric = job.safaState.workers.get(workerId);
+    if (!metric) {
+        metric = {
+            id: workerId,
+            status: "idle",
+            eligible: true,
+            bytesReceived: 0,
+            sampleBytes: 0,
+            sampleStartTime: 0,
+            lastThroughputBps: null,
+            emaThroughputBps: null,
+            sharePercent: null,
+            assignedQueue: [],
+            completedCount: 0,
+            failedCount: 0,
+            consecutiveFailures: 0,
+            lastUpdatedAt: 0
+        };
+        job.safaState.workers.set(workerId, metric);
+    }
+    return metric;
+}
+
+function updateWorkerThroughput(metric, bytesDelta, elapsedMs, alpha = SAFA_DEFAULT_ALPHA, { forceFinalize = false } = {}) {
+    if (!metric || !Number.isFinite(bytesDelta) || bytesDelta <= 0 || !Number.isFinite(elapsedMs) || elapsedMs <= 0) {
+        return null;
+    }
+    if (forceFinalize) {
+        if (elapsedMs < 20 || bytesDelta < 512) {
+            return null;
+        }
+    } else if (elapsedMs < SAFA_MIN_SAMPLE_MS || bytesDelta < SAFA_MIN_SAMPLE_BYTES) {
+        return null;
+    }
+
+    const smoothing = Number.isFinite(alpha) && alpha > 0 && alpha <= 1 ? alpha : SAFA_DEFAULT_ALPHA;
+    const currentBps = (bytesDelta * 1000) / elapsedMs;
+    const nextEma = metric.emaThroughputBps === null
+        ? currentBps
+        : (smoothing * currentBps + (1 - smoothing) * metric.emaThroughputBps);
+
+    metric.lastThroughputBps = currentBps;
+    metric.emaThroughputBps = nextEma;
+    metric.lastUpdatedAt = Date.now();
+    return { currentBps, emaBps: nextEma };
+}
+
+function computeSafaTargetCounts(workerMetrics, totalChunks, options = {}) {
+    const minPerWorker = Number.isSafeInteger(options.minPerWorker) && options.minPerWorker >= 0
+        ? options.minPerWorker
+        : SAFA_MIN_ASSIGNED_PER_WORKER;
+    const maxShareRatio = Number.isFinite(options.maxShareRatio) && options.maxShareRatio > 0 && options.maxShareRatio <= 1
+        ? options.maxShareRatio
+        : SAFA_MAX_SHARE_RATIO;
+
+    const counts = new Map();
+    const shares = new Map();
+    if (!Array.isArray(workerMetrics) || totalChunks <= 0) {
+        return { counts, shares };
+    }
+
+    const eligible = workerMetrics.filter(w => w && w.eligible && w.status !== "failed" && w.status !== "stopped");
+    if (eligible.length === 0) {
+        return { counts, shares };
+    }
+
+    if (eligible.length === 1) {
+        counts.set(eligible[0].id, totalChunks);
+        shares.set(eligible[0].id, 100);
+        return { counts, shares };
+    }
+
+    // Compute baseline weight for workers with no throughput history yet using median of measured peers
+    const measured = eligible
+        .map(w => w.emaThroughputBps)
+        .filter(v => Number.isFinite(v) && v > 0)
+        .sort((a, b) => a - b);
+
+    const fallbackWeight = measured.length > 0
+        ? measured[Math.floor(measured.length / 2)]
+        : 1;
+
+    const weights = new Map();
+    let totalWeight = 0;
+    for (const w of eligible) {
+        const weight = Number.isFinite(w.emaThroughputBps) && w.emaThroughputBps > 0
+            ? w.emaThroughputBps
+            : fallbackWeight;
+        weights.set(w.id, weight);
+        totalWeight += weight;
+    }
+
+    // Tail / small-file case: fewer chunks than eligible workers -> give remaining chunks to fastest workers
+    if (totalChunks < eligible.length) {
+        const ranked = [...eligible].sort((a, b) => {
+            const diff = (weights.get(b.id) || 0) - (weights.get(a.id) || 0);
+            if (Math.abs(diff) > 1e-6) return diff;
+            return (b.completedCount || 0) - (a.completedCount || 0) || (a.id - b.id);
+        });
+        for (const w of eligible) {
+            counts.set(w.id, 0);
+            shares.set(w.id, totalWeight > 0 ? Math.round(((weights.get(w.id) || 0) / totalWeight) * 100) : 0);
+        }
+        for (let i = 0; i < totalChunks; i++) {
+            counts.set(ranked[i].id, 1);
+        }
+        return { counts, shares };
+    }
+
+    // Clamp shares so faster workers get more work without starving slower healthy workers
+    const rawShares = new Map();
+    for (const w of eligible) {
+        rawShares.set(w.id, totalWeight > 0 ? (weights.get(w.id) / totalWeight) : (1 / eligible.length));
+    }
+
+    const effectiveMaxShare = Math.max(1 / eligible.length, maxShareRatio);
+    const clamped = new Map();
+    let lockedShare = 0;
+    const unlockedIds = [];
+    for (const w of eligible) {
+        const s = rawShares.get(w.id);
+        if (s > effectiveMaxShare) {
+            clamped.set(w.id, effectiveMaxShare);
+            lockedShare += effectiveMaxShare;
+        } else {
+            unlockedIds.push(w.id);
+        }
+    }
+
+    if (unlockedIds.length > 0 && lockedShare < 1) {
+        const unlockedRawSum = unlockedIds.reduce((sum, id) => sum + rawShares.get(id), 0);
+        const remainingShare = 1 - lockedShare;
+        for (const id of unlockedIds) {
+            clamped.set(id, unlockedRawSum > 0 ? (rawShares.get(id) / unlockedRawSum) * remainingShare : (remainingShare / unlockedIds.length));
+        }
+    } else {
+        for (const w of eligible) {
+            if (!clamped.has(w.id)) clamped.set(w.id, 1 / eligible.length);
+        }
+    }
+
+    let allocated = 0;
+    const remainders = [];
+    const effectiveMin = totalChunks >= eligible.length * minPerWorker ? minPerWorker : 0;
+    const maxAllowed = Math.max(effectiveMin, Math.ceil(effectiveMaxShare * totalChunks));
+
+    for (const w of eligible) {
+        const share = clamped.get(w.id);
+        shares.set(w.id, Math.round(share * 100));
+        const exact = share * totalChunks;
+        const base = Math.min(maxAllowed, Math.max(effectiveMin, Math.floor(exact)));
+        counts.set(w.id, base);
+        allocated += base;
+        remainders.push({ id: w.id, rem: exact - Math.floor(exact), weight: weights.get(w.id) || 0 });
+    }
+
+    // Reconcile rounding differences deterministically
+    if (allocated < totalChunks) {
+        remainders.sort((a, b) => (b.rem - a.rem) || (b.weight - a.weight) || (a.id - b.id));
+        let idx = 0;
+        while (allocated < totalChunks && idx < remainders.length * 4) {
+            const target = remainders[idx % remainders.length];
+            const cur = counts.get(target.id);
+            if (cur < maxAllowed || idx >= remainders.length) {
+                counts.set(target.id, cur + 1);
+                allocated += 1;
+            }
+            idx += 1;
+        }
+    } else if (allocated > totalChunks) {
+        remainders.sort((a, b) => (a.rem - b.rem) || (a.weight - b.weight) || (b.id - a.id));
+        let idx = 0;
+        while (allocated > totalChunks && idx < remainders.length * 4) {
+            const target = remainders[idx % remainders.length];
+            const cur = counts.get(target.id);
+            if (cur > effectiveMin) {
+                counts.set(target.id, cur - 1);
+                allocated -= 1;
+            }
+            idx += 1;
+        }
+    }
+
+    return { counts, shares };
+}
+
+function collectRemainingChunks(job) {
+    const byStart = new Map();
+    if (Array.isArray(job.chunkQueue)) {
+        for (const c of job.chunkQueue) {
+            if (c && Number.isSafeInteger(c.start) && Number.isSafeInteger(c.end) && c.start <= c.end) {
+                byStart.set(c.start, { start: c.start, end: c.end, retryCount: c.retryCount || 0 });
+            }
+        }
+    }
+    if (job.safaState?.workers instanceof Map) {
+        for (const metric of job.safaState.workers.values()) {
+            if (Array.isArray(metric.assignedQueue)) {
+                for (const c of metric.assignedQueue) {
+                    if (c && Number.isSafeInteger(c.start) && Number.isSafeInteger(c.end) && c.start <= c.end && !byStart.has(c.start)) {
+                        byStart.set(c.start, { start: c.start, end: c.end, retryCount: c.retryCount || 0 });
+                    }
+                }
+            }
+        }
+    }
+    return Array.from(byStart.values()).sort((a, b) => a.start - b.start);
+}
+
+function releaseWorkerAssignedChunks(job, workerId) {
+    const metric = job.safaState?.workers?.get(workerId);
+    if (!metric || !Array.isArray(metric.assignedQueue) || metric.assignedQueue.length === 0) return 0;
+
+    const existingStarts = new Set((job.chunkQueue || []).map(c => c.start));
+    let moved = 0;
+    while (metric.assignedQueue.length > 0) {
+        const c = metric.assignedQueue.shift();
+        if (c && !existingStarts.has(c.start)) {
+            job.chunkQueue.push({ start: c.start, end: c.end, retryCount: c.retryCount || 0 });
+            existingStarts.add(c.start);
+            moved += 1;
+        }
+    }
+    if (moved > 0) {
+        job.chunkQueue.sort((a, b) => a.start - b.start);
+    }
+    return moved;
+}
+
+function rebalanceSafaAssignments(job, generation, { force = false, reason = "periodic" } = {}) {
+    if (!job || job.schedulingMode !== SCHEDULING_MODE_SAFA) return false;
+    if (job.status !== "downloading" || job.workerPoolGeneration !== generation) return false;
+    if (!job.safaState) job.safaState = createSafaState();
+
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (!force && (now - job.safaState.lastRebalanceTime) < SAFA_REBALANCE_COOLDOWN_MS) {
+        return false;
+    }
+
+    const activeWorkers = Array.from(job.safaState.workers.values());
+    const eligibleWorkers = activeWorkers.filter(w => w.eligible && w.status !== "failed" && w.status !== "stopped");
+
+    // Total unassigned pool = job.chunkQueue + unstarted assignedQueue items (never active running chunks!)
+    const pool = collectRemainingChunks(job);
+    if (pool.length === 0 || eligibleWorkers.length === 0) {
+        return false;
+    }
+
+    const tStart = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const { counts, shares } = computeSafaTargetCounts(activeWorkers, pool.length);
+
+    // Hysteresis: avoid churn if shares didn't shift meaningfully and no worker is starved/overloaded
+    if (!force && Object.keys(job.safaState.lastShares).length > 0 && job.chunkQueue.length === 0) {
+        let maxShift = 0;
+        for (const [id, pct] of shares.entries()) {
+            const prevPct = job.safaState.lastShares[id] ?? pct;
+            maxShift = Math.max(maxShift, Math.abs(pct - prevPct) / 100);
+        }
+        const anyStarved = eligibleWorkers.some(w => (counts.get(w.id) || 0) > 0 && w.assignedQueue.length === 0);
+        if (maxShift < SAFA_MIN_DELTA_RATIO && !anyStarved) {
+            return false;
+        }
+    }
+
+    // Clear unstarted queues and reassign deterministically without touching any active in-flight chunk
+    job.chunkQueue = [];
+    for (const metric of activeWorkers) {
+        metric.assignedQueue = [];
+        metric.sharePercent = shares.has(metric.id) ? shares.get(metric.id) : null;
+    }
+
+    let cursor = 0;
+    const orderedWorkers = [...eligibleWorkers].sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0) || (a.id - b.id));
+    for (const metric of orderedWorkers) {
+        const take = counts.get(metric.id) || 0;
+        for (let i = 0; i < take && cursor < pool.length; i++) {
+            metric.assignedQueue.push(pool[cursor++]);
+        }
+    }
+    while (cursor < pool.length) {
+        job.chunkQueue.push(pool[cursor++]);
+    }
+
+    const tEnd = typeof performance !== "undefined" ? performance.now() : Date.now();
+    job.safaState.lastRebalanceTime = now;
+    job.safaState.rebalanceCount += 1;
+    job.safaState.schedulingOverheadMs += Math.max(0, tEnd - tStart);
+
+    const shareRecord = {};
+    const parts = [];
+    for (const [id, pct] of shares.entries()) {
+        shareRecord[id] = pct;
+        parts.push(`W${id}:${pct}%`);
+    }
+    job.safaState.lastShares = shareRecord;
+    job.safaState.lastAllocationSummary = `${parts.join(" · ")} (${reason})`;
+
+    return true;
+}
+
+function acquireNextChunkForWorker(job, workerId, generation) {
+    if (!job || job.workerPoolGeneration !== generation || job.status !== "downloading") {
+        return null;
+    }
+    if (job.schedulingMode !== SCHEDULING_MODE_SAFA) {
+        return job.chunkQueue.shift() || null;
+    }
+
+    const metric = ensureSafaWorkerMetric(job, workerId);
+    if (metric.assignedQueue.length > 0) {
+        return metric.assignedQueue.shift();
+    }
+
+    rebalanceSafaAssignments(job, generation, { force: true, reason: "worker_idle" });
+    if (metric.assignedQueue.length > 0) {
+        return metric.assignedQueue.shift();
+    }
+    return job.chunkQueue.shift() || null;
+}
+
 let popupWindowId = null;
 let isCreatingPopup = false;
+
+function normalizeSha256(value) {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim().toLowerCase();
+    return trimmed.length > 0 ? trimmed : null;
+}
+
+function isValidSha256Hex(value) {
+    return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
 
 function generateJobId(nativeDownloadId = null) {
     jobSequence += 1;
@@ -37,10 +425,14 @@ function createDownloadJob({
     mimeType = "application/octet-stream",
     totalBytes,
     validators = null,
+    expectedSha256 = null,
     chunkSize,
     activeThreads,
+    schedulingMode = null,
+    safaAlpha = SAFA_DEFAULT_ALPHA,
     chunks = []
 }) {
+    const resolvedMode = normalizeSchedulingMode(schedulingMode || defaultSchedulingMode);
     const job = {
         id: id || generateJobId(nativeDownloadId),
         nativeDownloadId,
@@ -49,6 +441,11 @@ function createDownloadJob({
         mimeType,
         totalBytes,
         validators: validators || { strongETag: null, etag: null, lastModified: null, ifRange: null },
+        expectedSha256: normalizeSha256(expectedSha256),
+        computedSha256: null,
+        integrityStatus: null,
+        schedulingMode: resolvedMode,
+        safaState: createSafaState(safaAlpha),
         status: "downloading",
         isDownloading: true,
         isPaused: false,
@@ -73,7 +470,10 @@ function createDownloadJob({
         pausePromise: null,
         resumePromise: null,
         stopPromise: null,
+        exportPromise: null,
         exportDownloadId: null,
+        exportObjectUrl: null,
+        exportViaOffscreen: false,
         createdAt: Date.now(),
         updatedAt: Date.now()
     };
@@ -457,11 +857,13 @@ function openFragmentDB() {
         return Promise.reject(new Error("IndexedDB is unavailable in this environment"));
     }
 
-    dbOpenPromise = new Promise((resolve, reject) => {
+    let settledSynchronously = false;
+    const promise = new Promise((resolve, reject) => {
         let request;
         try {
             request = indexedDB.open(IDB_NAME, IDB_VERSION);
         } catch (err) {
+            settledSynchronously = true;
             dbOpenPromise = null;
             reject(err);
             return;
@@ -528,7 +930,10 @@ function openFragmentDB() {
         };
     });
 
-    return dbOpenPromise;
+    if (!settledSynchronously) {
+        dbOpenPromise = promise;
+    }
+    return promise;
 }
 
 function idbRequestToPromise(req) {
@@ -558,15 +963,19 @@ function serializeJobRecord(job, timestamp = Date.now()) {
         validators: job.validators || { strongETag: null, etag: null, lastModified: null, ifRange: null },
         chunkSize: job.chunkSize,
         activeThreads: job.activeThreads,
+        schedulingMode: normalizeSchedulingMode(job.schedulingMode),
         status: job.status,
         isPaused: Boolean(job.isPaused),
         downloadCompleted: Boolean(job.downloadCompleted),
         errorMessage: job.errorMessage || null,
         exportDownloadId: job.exportDownloadId ?? null,
+        exportObjectUrl: job.exportObjectUrl || null,
+        exportViaOffscreen: Boolean(job.exportViaOffscreen),
+        expectedSha256: job.expectedSha256 || null,
+        computedSha256: job.computedSha256 || null,
+        integrityStatus: job.integrityStatus || null,
         completedBytes: job.completedBytes || 0,
-        remainingChunks: Array.isArray(job.chunkQueue)
-            ? job.chunkQueue.map(c => ({ start: c.start, end: c.end, retryCount: c.retryCount || 0 }))
-            : [],
+        remainingChunks: collectRemainingChunks(job),
         threadProgress: job.threadProgress || {},
         createdAt: job.createdAt || timestamp,
         updatedAt: timestamp
@@ -878,20 +1287,20 @@ async function restoreCheckpoint() {
             for (const record of persistedJobs) {
                 if (!record || !record.id) continue;
 
-                // Never resurrect stopped, completed, or permanently errored downloads
+                // Never resurrect stopped or completed downloads
                 if (record.status === "stopped" || record.status === "stopping") {
                     await deleteJobFromDB(record.id).catch(() => {});
                     continue;
                 }
-                if (record.status === "completed" || record.status === "error") {
+                if (record.status === "completed") {
                     continue;
                 }
 
-                // Validate required job metadata
+                // Validate required job metadata (allow totalBytes === 0 for zero-byte files)
                 if (
                     !record.url ||
                     !Number.isSafeInteger(record.totalBytes) ||
-                    record.totalBytes <= 0
+                    record.totalBytes < 0
                 ) {
                     console.warn(`[IDB] Corrupt job metadata for ${record.id}; deleting.`);
                     await deleteJobFromDB(record.id).catch(() => {});
@@ -910,7 +1319,17 @@ async function restoreCheckpoint() {
                     rawChunks
                 );
 
-                if (corruptChunkIds.length > 0) {
+                if (record.status === "error") {
+                    const hasRecoverableChunks = record.totalBytes === 0
+                        ? rawChunks.length === 0
+                        : validChunks.length > 0;
+                    if (!hasRecoverableChunks) {
+                        console.log(`[IDB] Skipping non-recoverable error job ${record.id} (no valid persisted chunks)`);
+                        continue;
+                    }
+                }
+
+                if (record.status !== "error" && corruptChunkIds.length > 0) {
                     console.warn(`[IDB] Removed ${corruptChunkIds.length} corrupt/duplicate chunk(s) for ${record.id}`);
                     await deleteChunkRecordsByIds(corruptChunkIds).catch(() => {});
                 }
@@ -934,6 +1353,7 @@ async function restoreCheckpoint() {
                     record.isPaused || record.status === "paused" || record.status === "pausing"
                 );
 
+                const prevActiveJobId = activeJobId;
                 const job = createDownloadJob({
                     id: record.id,
                     nativeDownloadId: record.nativeDownloadId ?? null,
@@ -942,13 +1362,20 @@ async function restoreCheckpoint() {
                     mimeType: record.mimeType || "application/octet-stream",
                     totalBytes: record.totalBytes,
                     validators: record.validators || null,
+                    expectedSha256: record.expectedSha256 || null,
                     chunkSize,
                     activeThreads,
+                    schedulingMode: record.schedulingMode || SCHEDULING_MODE_FIXED,
                     chunks: missingChunks
                 });
 
                 job.createdAt = record.createdAt || Date.now();
                 job.updatedAt = record.updatedAt || Date.now();
+                job.computedSha256 = record.computedSha256 || null;
+                job.integrityStatus = record.integrityStatus || null;
+                job.exportDownloadId = record.exportDownloadId ?? null;
+                job.exportObjectUrl = record.exportObjectUrl || null;
+                job.exportViaOffscreen = Boolean(record.exportViaOffscreen);
                 job.results = validChunks.map(c => ({
                     start: c.start,
                     end: c.end,
@@ -969,7 +1396,69 @@ async function restoreCheckpoint() {
                     continue;
                 }
 
-                // Active or exporting job interrupted by SW termination
+                if (record.status === "error") {
+                    job.status = "error";
+                    job.isPaused = false;
+                    job.isDownloading = false;
+                    job.downloadCompleted = false;
+                    job.errorMessage = record.errorMessage || "Previous download or export failed";
+                    job.exportDownloadId = null;
+                    job.exportObjectUrl = null;
+                    if (prevActiveJobId && downloadJobs.has(prevActiveJobId)) {
+                        activeJobId = prevActiveJobId;
+                    }
+                    restoredAny = true;
+                    console.log(`[IDB] Restored recoverable error job ${job.id} (${completedBytes}/${job.totalBytes} bytes cached)`);
+                    continue;
+                }
+
+                // Recover in-progress or interrupted export without triggering duplicate exports
+                if (record.status === "exporting") {
+                    job.status = "exporting";
+                    job.isPaused = false;
+                    job.isDownloading = false;
+                    restoredAny = true;
+
+                    if (record.exportDownloadId !== null && record.exportDownloadId !== undefined) {
+                        exportDownloadMap.set(record.exportDownloadId, job.id);
+                        let exportItem = null;
+                        if (typeof chrome !== "undefined" && chrome.downloads?.search) {
+                            try {
+                                const items = await chrome.downloads.search({ id: record.exportDownloadId });
+                                exportItem = Array.isArray(items) && items.length > 0 ? items[0] : null;
+                            } catch (_) {
+                                exportItem = null;
+                            }
+                        }
+
+                        if (exportItem?.state === "complete") {
+                            exportDownloadMap.delete(record.exportDownloadId);
+                            await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+                            await finalizeJobExportSuccess(job);
+                        } else if (exportItem?.state === "in_progress") {
+                            console.log(`[IDB] Resuming tracking of in-progress export ${record.exportDownloadId} for ${job.id}`);
+                        } else {
+                            exportDownloadMap.delete(record.exportDownloadId);
+                            await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+                            job.exportDownloadId = null;
+                            job.exportObjectUrl = null;
+                            const reason = exportItem?.state === "interrupted"
+                                ? `Export interrupted before restart: ${exportItem.error || "unknown"}`
+                                : "Export could not be confirmed after service-worker restart; downloaded chunks preserved";
+                            await failJob(job, reason);
+                        }
+                    } else {
+                        await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+                        job.exportObjectUrl = null;
+                        await failJob(
+                            job,
+                            "Export interrupted during service-worker termination; downloaded chunks preserved for recovery"
+                        );
+                    }
+                    continue;
+                }
+
+                // Active job interrupted by SW termination
                 job.status = "downloading";
                 job.isPaused = false;
                 job.isDownloading = true;
@@ -1037,7 +1526,7 @@ async function cleanupOrphanedChunks() {
         const chunkStore = tx.objectStore(STORE_CHUNKS);
         const allChunks = await idbRequestToPromise(chunkStore.getAll());
         for (const c of allChunks) {
-            if (!c || !validJobIds.has(c.downloadId)) {
+            if (!c || (!validJobIds.has(c.downloadId) && !downloadJobs.has(c.downloadId))) {
                 chunkStore.delete(c.chunkId);
             }
         }
@@ -1292,7 +1781,7 @@ function broadcastProgress(job, force = false) {
 
     recomputeJobDownloadedBytes(job);
     const elapsed = (now - job.startTime) / 1000;
-    const speedBps = elapsed > 0 ? job.sessionDownloadedBytes / elapsed : 0;
+    const speedBps = elapsed >= 0.5 && job.sessionDownloadedBytes > 0 ? job.sessionDownloadedBytes / elapsed : 0;
 
     const measuredMbps = job.bandwidthDetector.recordMeasurement(job.sessionDownloadedBytes, now);
     if (measuredMbps !== null) {
@@ -1304,6 +1793,8 @@ function broadcastProgress(job, force = false) {
         speedText = `${(speedBps / (1024 * 1024)).toFixed(2)} MB/s`;
     }
 
+    const remainingBytes = Math.max(0, job.totalBytes - job.globalDownloadedBytes);
+    const etaSeconds = speedBps > 0 ? Math.ceil(remainingBytes / speedBps) : null;
     const globalPercent = job.totalBytes > 0 ? Math.round((job.globalDownloadedBytes / job.totalBytes) * 100) : 0;
     const threadsData = Object.keys(job.threadProgress).map(id => ({
         id: id,
@@ -1313,18 +1804,161 @@ function broadcastProgress(job, force = false) {
     }));
     const avgBandwidth = job.bandwidthDetector.getAverageBandwidth();
 
-    chrome.runtime.sendMessage({
-        action: "updateProgress",
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        chrome.runtime.sendMessage({
+            action: "updateProgress",
+            downloadId: job.id,
+            filename: job.filename,
+            status: job.status,
+            globalPercent: globalPercent,
+            speed: speedText,
+            speedBps: Math.round(speedBps),
+            etaSeconds,
+            downloadedBytes: job.globalDownloadedBytes,
+            totalBytes: job.totalBytes,
+            globalDownloadedMB: job.globalDownloadedBytes / (1024 * 1024),
+            globalTotalMB: job.totalBytes / (1024 * 1024),
+            threadsData: threadsData,
+            bandwidth: avgBandwidth > 0 ? avgBandwidth.toFixed(2) : "--",
+            activeThreads: job.activeThreads,
+            activeWorkersCount: job.activeWorkers.size,
+            chunkCount: collectRemainingChunks(job).length,
+            safa: serializeSafaSnapshot(job)
+        }).catch(() => {});
+    }
+}
+
+function serializeSafaSnapshot(job) {
+    if (!job) return null;
+    const mode = normalizeSchedulingMode(job.schedulingMode);
+    const safaState = job.safaState || createSafaState();
+    const isSafaActive = mode === SCHEDULING_MODE_SAFA && job.status === "downloading" && !job.isPaused;
+
+    const remainingList = collectRemainingChunks(job);
+    let assignedCount = 0;
+    const workers = [];
+
+    if (job.activeWorkers instanceof Map) {
+        for (const [wid, w] of job.activeWorkers.entries()) {
+            if (w && w.chunk) assignedCount += 1;
+            const m = safaState.workers.get(wid);
+            if (!m) {
+                workers.push({
+                    id: wid,
+                    status: w?.chunk ? "active" : "idle",
+                    eligible: true,
+                    throughputBps: null,
+                    emaThroughputBps: null,
+                    sharePercent: null,
+                    assignedCount: w?.chunk ? 1 : 0,
+                    completedCount: 0,
+                    failedCount: 0
+                });
+            }
+        }
+    }
+
+    for (const m of safaState.workers.values()) {
+        const activeEntry = job.activeWorkers instanceof Map ? job.activeWorkers.get(m.id) : null;
+        const activeForWorker = activeEntry && activeEntry.chunk ? 1 : 0;
+        const queuedForWorker = Array.isArray(m.assignedQueue) ? m.assignedQueue.length : 0;
+        assignedCount += queuedForWorker;
+        workers.push({
+            id: m.id,
+            status: m.status,
+            eligible: Boolean(m.eligible),
+            throughputBps: Number.isFinite(m.lastThroughputBps) ? Math.round(m.lastThroughputBps) : null,
+            emaThroughputBps: Number.isFinite(m.emaThroughputBps) ? Math.round(m.emaThroughputBps) : null,
+            sharePercent: Number.isFinite(m.sharePercent) ? m.sharePercent : null,
+            assignedCount: activeForWorker + queuedForWorker,
+            completedCount: m.completedCount || 0,
+            failedCount: m.failedCount || 0
+        });
+    }
+
+    workers.sort((a, b) => a.id - b.id);
+    const completedChunksCount = Array.isArray(job.results) ? job.results.length : 0;
+
+    return {
+        mode,
+        active: isSafaActive,
+        alpha: safaState.alpha,
+        rebalanceCount: safaState.rebalanceCount || 0,
+        schedulingOverheadMs: Number((safaState.schedulingOverheadMs || 0).toFixed(2)),
+        lastAllocationSummary: mode === SCHEDULING_MODE_SAFA ? (safaState.lastAllocationSummary || null) : null,
+        chunks: {
+            assigned: assignedCount,
+            completed: completedChunksCount,
+            pending: remainingList.length
+        },
+        workers
+    };
+}
+
+function serializeJobSnapshot(job) {
+    if (!job) return null;
+    recomputeJobDownloadedBytes(job);
+
+    const downloadedBytes = job.globalDownloadedBytes || 0;
+    const totalBytes = Number.isSafeInteger(job.totalBytes) ? job.totalBytes : 0;
+    const isActiveDownloading = job.status === "downloading" && !job.isPaused;
+    const elapsed = isActiveDownloading && job.startTime ? (Date.now() - job.startTime) / 1000 : 0;
+    const speedBps = (isActiveDownloading && elapsed >= 0.5 && job.sessionDownloadedBytes > 0)
+        ? Math.round(job.sessionDownloadedBytes / elapsed)
+        : 0;
+    const remainingBytes = Math.max(0, totalBytes - downloadedBytes);
+    const etaSeconds = (isActiveDownloading && speedBps > 0)
+        ? Math.ceil(remainingBytes / speedBps)
+        : null;
+
+    let percent = 0;
+    if (job.downloadCompleted || job.status === "completed") {
+        percent = 100;
+    } else if (totalBytes === 0 && job.status === "exporting") {
+        percent = 100;
+    } else if (totalBytes > 0) {
+        percent = Math.min(100, Math.round((downloadedBytes / totalBytes) * 100));
+    }
+
+    const activeWorkersCount = job.activeWorkers instanceof Map ? job.activeWorkers.size : 0;
+    const remainingList = collectRemainingChunks(job);
+    const hasIncompleteChunks = remainingList.length > 0;
+
+    return {
         downloadId: job.id,
-        filename: job.filename,
-        globalPercent: globalPercent,
-        speed: speedText,
-        globalDownloadedMB: job.globalDownloadedBytes / (1024 * 1024),
-        globalTotalMB: job.totalBytes / (1024 * 1024),
-        threadsData: threadsData,
-        bandwidth: avgBandwidth > 0 ? avgBandwidth.toFixed(2) : "--",
-        activeThreads: job.activeThreads,
-        chunkCount: job.chunkQueue.length
+        filename: job.filename || "downloaded_file",
+        mimeType: job.mimeType || "application/octet-stream",
+        status: job.status,
+        schedulingMode: normalizeSchedulingMode(job.schedulingMode),
+        isDownloading: Boolean(job.isDownloading),
+        isPaused: Boolean(job.isPaused),
+        downloadCompleted: Boolean(job.downloadCompleted),
+        error: job.errorMessage || null,
+        downloadedBytes,
+        totalBytes,
+        percent,
+        speedBps,
+        etaSeconds,
+        activeWorkersCount,
+        activeThreads: job.activeThreads || 1,
+        remainingChunksCount: remainingList.length,
+        integrityStatus: job.integrityStatus || null,
+        safa: serializeSafaSnapshot(job),
+        canPause: job.status === "downloading" && !job.isPaused && !job.pausePromise,
+        canResume: job.status === "paused" && !job.resumePromise,
+        canStop: ["downloading", "paused", "pausing", "exporting", "error"].includes(job.status) && !job.stopPromise,
+        canRetryExport: job.status === "error" && !hasIncompleteChunks && !retryLocks.has(job.id) && !exportLocks.has(job.id),
+        createdAt: job.createdAt || 0,
+        updatedAt: job.updatedAt || 0
+    };
+}
+
+function broadcastJobState(job) {
+    if (!job || typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+    chrome.runtime.sendMessage({
+        action: "jobStateChanged",
+        downloadId: job.id,
+        job: serializeJobSnapshot(job)
     }).catch(() => {});
 }
 
@@ -1371,6 +2005,15 @@ async function failJob(job, reason, generation = null, { clearData = false } = {
 
     if (clearData) {
         job.chunkQueue = [];
+        if (job.exportObjectUrl) {
+            await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+            job.exportObjectUrl = null;
+        }
+        if (job.exportDownloadId !== null && job.exportDownloadId !== undefined) {
+            exportDownloadMap.delete(job.exportDownloadId);
+            job.exportDownloadId = null;
+        }
+
         job.results = [];
         job.completedBytes = 0;
         await clearJobChunksFromDB(job.id).catch(() => {});
@@ -1380,11 +2023,14 @@ async function failJob(job, reason, generation = null, { clearData = false } = {
         console.warn(`[IDB] Could not persist error state for ${job.id}:`, err);
     });
 
-    chrome.runtime.sendMessage({
-        action: "downloadError",
-        downloadId: job.id,
-        error: reason
-    }).catch(() => {});
+    broadcastJobState(job);
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        chrome.runtime.sendMessage({
+            action: "downloadError",
+            downloadId: job.id,
+            error: reason
+        }).catch(() => {});
+    }
 }
 
 async function persistChunkSegment(job, generation, start, dataBlob, chunkStatus = "completed", retryCount = 0) {
@@ -1470,6 +2116,13 @@ async function downloadWorker(job, id, generation) {
     };
     job.activeWorkers.set(id, workerEntry);
 
+    const safaMetric = ensureSafaWorkerMetric(job, id);
+    safaMetric.status = "active";
+    safaMetric.eligible = true;
+    safaMetric.consecutiveFailures = 0;
+    safaMetric.sampleBytes = 0;
+    safaMetric.sampleStartTime = 0;
+
     try {
         while (true) {
             if (
@@ -1480,11 +2133,14 @@ async function downloadWorker(job, id, generation) {
                 break;
             }
 
-            const chunk = job.chunkQueue.shift();
+            const chunk = acquireNextChunkForWorker(job, id, generation);
             if (!chunk) break;
 
             workerEntry.chunk = chunk;
             workerEntry.downloaded = 0;
+            const chunkAttemptStart = typeof performance !== "undefined" ? performance.now() : Date.now();
+            safaMetric.sampleBytes = 0;
+            safaMetric.sampleStartTime = chunkAttemptStart;
 
             const chunkSize = chunk.end - chunk.start + 1;
             job.threadProgress[id] = {
@@ -1607,6 +2263,24 @@ async function downloadWorker(job, id, generation) {
                     workerEntry.downloaded = Math.max(0, downloaded - persistedOffset);
                     job.sessionDownloadedBytes += value.length;
 
+                    if (job.schedulingMode === SCHEDULING_MODE_SAFA) {
+                        safaMetric.bytesReceived += value.length;
+                        safaMetric.sampleBytes += value.length;
+                        const nowSample = typeof performance !== "undefined" ? performance.now() : Date.now();
+                        const windowElapsed = nowSample - safaMetric.sampleStartTime;
+                        const updated = updateWorkerThroughput(
+                            safaMetric,
+                            safaMetric.sampleBytes,
+                            windowElapsed,
+                            job.safaState?.alpha ?? SAFA_DEFAULT_ALPHA
+                        );
+                        if (updated) {
+                            safaMetric.sampleBytes = 0;
+                            safaMetric.sampleStartTime = nowSample;
+                            rebalanceSafaAssignments(job, generation, { reason: "throughput_update" });
+                        }
+                    }
+
                     job.threadProgress[id].percent = Math.round((downloaded / chunkSize) * 100);
                     job.threadProgress[id].downloadedMB = downloaded / (1024 * 1024);
 
@@ -1665,6 +2339,25 @@ async function downloadWorker(job, id, generation) {
                 job.threadProgress[id].percent = 100;
                 workerEntry.downloaded = 0;
                 workerEntry.chunk = null;
+
+                safaMetric.completedCount += 1;
+                safaMetric.consecutiveFailures = 0;
+                safaMetric.eligible = true;
+                if (job.schedulingMode === SCHEDULING_MODE_SAFA) {
+                    const nowFinish = typeof performance !== "undefined" ? performance.now() : Date.now();
+                    if (safaMetric.sampleBytes > 0) {
+                        updateWorkerThroughput(
+                            safaMetric,
+                            safaMetric.sampleBytes,
+                            nowFinish - safaMetric.sampleStartTime,
+                            job.safaState?.alpha ?? SAFA_DEFAULT_ALPHA,
+                            { forceFinalize: true }
+                        );
+                        safaMetric.sampleBytes = 0;
+                        safaMetric.sampleStartTime = nowFinish;
+                    }
+                    rebalanceSafaAssignments(job, generation, { reason: "chunk_completed" });
+                }
             } catch (err) {
                 // Distinguish pause/stop/stale abort from real network errors
                 if (
@@ -1743,6 +2436,13 @@ async function downloadWorker(job, id, generation) {
                 const remainingStart = chunk.start + persistedOffset;
                 const nextRetryCount = (chunk.retryCount || 0) + 1;
 
+                safaMetric.failedCount += 1;
+                safaMetric.consecutiveFailures += 1;
+                if (job.schedulingMode === SCHEDULING_MODE_SAFA) {
+                    safaMetric.eligible = false;
+                    releaseWorkerAssignedChunks(job, id);
+                }
+
                 if (nextRetryCount > MAX_CHUNK_RETRIES) {
                     if (remainingStart <= chunk.end) {
                         requeueChunkIfAllowed(job, generation, {
@@ -1767,6 +2467,10 @@ async function downloadWorker(job, id, generation) {
                     });
                 }
 
+                if (job.schedulingMode === SCHEDULING_MODE_SAFA) {
+                    rebalanceSafaAssignments(job, generation, { force: true, reason: "worker_failed" });
+                }
+
                 try {
                     await saveCheckpoint(job, true);
                 } catch (storageErr) {
@@ -1782,6 +2486,15 @@ async function downloadWorker(job, id, generation) {
                     // Woken immediately by pause or stop during retry backoff
                     return;
                 }
+
+                if (job.schedulingMode === SCHEDULING_MODE_SAFA) {
+                    const otherHealthy = Array.from(job.safaState?.workers?.values() || []).some(
+                        w => w.id !== id && w.eligible && w.status === "active"
+                    );
+                    if (safaMetric.consecutiveFailures < 3 || !otherHealthy) {
+                        safaMetric.eligible = true;
+                    }
+                }
             } finally {
                 if (timeoutId !== null) clearTimeout(timeoutId);
                 workerEntry.controller.signal.removeEventListener("abort", forwardAbort);
@@ -1790,9 +2503,12 @@ async function downloadWorker(job, id, generation) {
             }
         }
     } finally {
+        releaseWorkerAssignedChunks(job, id);
         if (job.activeWorkers.get(id) === workerEntry) {
             job.activeWorkers.delete(id);
         }
+        safaMetric.status = job.status === "stopped" ? "stopped" : (safaMetric.failedCount > 0 && safaMetric.completedCount === 0 ? "failed" : "idle");
+        safaMetric.eligible = false;
         recomputeJobDownloadedBytes(job);
     }
 }
@@ -1808,10 +2524,15 @@ async function startWorkers(job) {
     const generation = job.workerPoolGeneration;
     job.sessionDownloadedBytes = 0;
     job.startTime = Date.now();
+    if (!job.safaState) {
+        job.safaState = createSafaState();
+    }
 
-    const workerCount = Math.max(1, Math.min(job.activeThreads, Math.max(1, job.chunkQueue.length)));
+    const totalRemaining = collectRemainingChunks(job).length;
+    const workerCount = Math.max(1, Math.min(job.activeThreads, Math.max(1, totalRemaining)));
     const workers = [];
     for (let i = 0; i < workerCount; i++) {
+        ensureSafaWorkerMetric(job, i);
         workers.push(downloadWorker(job, i, generation));
     }
 
@@ -1819,17 +2540,18 @@ async function startWorkers(job) {
         if (job.poolPromise === poolPromise) {
             job.poolPromise = null;
         }
+        const pendingChunks = collectRemainingChunks(job);
         if (
             job.workerPoolGeneration === generation &&
             job.status === "downloading" &&
-            job.chunkQueue.length === 0 &&
+            pendingChunks.length === 0 &&
             job.activeWorkers.size === 0
         ) {
             await mergeChunks(job);
         } else if (
             job.workerPoolGeneration === generation &&
             job.status === "downloading" &&
-            job.chunkQueue.length > 0 &&
+            pendingChunks.length > 0 &&
             job.activeWorkers.size === 0
         ) {
             failJob(job, "All download workers terminated with pending chunks", generation);
@@ -1844,9 +2566,15 @@ async function initDownload(url, totalBytes, validators = null, options = {}) {
     const filename = options.filename || "downloaded_file";
     const mimeType = options.mimeType || "application/octet-stream";
     const nativeDownloadId = options.nativeDownloadId ?? null;
+    const expectedSha256 = options.expectedSha256 || null;
+    const schedulingMode = normalizeSchedulingMode(options.schedulingMode || defaultSchedulingMode);
 
-    const activeThreads = calculateDynamicThreads(totalBytes);
-    const chunkSize = DynamicChunkOptimizer.getOptimalChunkSize(totalBytes, 0);
+    const activeThreads = Number.isSafeInteger(options.activeThreads) && options.activeThreads > 0
+        ? options.activeThreads
+        : calculateDynamicThreads(totalBytes);
+    const chunkSize = Number.isSafeInteger(options.chunkSize) && options.chunkSize > 0
+        ? options.chunkSize
+        : DynamicChunkOptimizer.getOptimalChunkSize(totalBytes, 0);
     const chunks = createChunks(totalBytes, chunkSize);
 
     const job = createDownloadJob({
@@ -1856,8 +2584,11 @@ async function initDownload(url, totalBytes, validators = null, options = {}) {
         mimeType,
         totalBytes,
         validators,
+        expectedSha256,
         chunkSize,
         activeThreads,
+        schedulingMode,
+        safaAlpha: options.safaAlpha,
         chunks
     });
 
@@ -1872,24 +2603,28 @@ async function initDownload(url, totalBytes, validators = null, options = {}) {
 
     console.log(`[Init][${job.id}] Starting with ${job.activeThreads} threads, chunk ${(chunkSize / (1024 * 1024)).toFixed(2)} MB for ${(totalBytes / (1024 * 1024)).toFixed(2)} MB file`);
 
-    // ==================== SWARM: Initialize P2P swarm ====================
-    if (swarmEnabled && typeof initializeSwarm === "function") {
-        initializeSwarm(url);
-        console.log('[SWARM] P2P swarm initialized for distributed downloading');
+    // P2P Swarm is isolated/disabled in MV3 service worker mode (see swarmEnabled = false).
+    broadcastJobState(job);
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        chrome.runtime.sendMessage({
+            action: "updateProgress",
+            downloadId: job.id,
+            filename: job.filename,
+            status: job.status,
+            globalPercent: 0,
+            speed: "0 KB/s",
+            speedBps: 0,
+            etaSeconds: null,
+            downloadedBytes: 0,
+            totalBytes: job.totalBytes,
+            globalDownloadedMB: 0,
+            globalTotalMB: (job.totalBytes / (1024 * 1024)).toFixed(2),
+            threadsData: [],
+            bandwidth: null,
+            activeThreads: job.activeThreads,
+            activeWorkersCount: 0
+        }).catch(() => {});
     }
-
-    chrome.runtime.sendMessage({
-        action: "updateProgress",
-        downloadId: job.id,
-        filename: job.filename,
-        globalPercent: 0,
-        speed: "0 KB/s",
-        globalDownloadedMB: 0,
-        globalTotalMB: (job.totalBytes / (1024 * 1024)).toFixed(2),
-        threadsData: [],
-        bandwidth: null,
-        activeThreads: job.activeThreads
-    }).catch(() => {});
 
     startWorkers(job);
     return job;
@@ -1932,6 +2667,7 @@ async function pauseJob(jobId = null) {
         job.status = "pausing";
         job.isDownloading = false;
         job.isPaused = true;
+        broadcastJobState(job);
 
         abortJobWorkers(job, "Paused by user");
         if (job.poolPromise) {
@@ -1944,6 +2680,7 @@ async function pauseJob(jobId = null) {
             job.status = "paused";
             try {
                 await saveCheckpoint(job, true);
+                broadcastJobState(job);
             } catch (storageErr) {
                 const info = classifyStorageError(storageErr, "Failed to persist paused state");
                 await failJob(job, info.message);
@@ -2008,6 +2745,7 @@ async function resumeJob(jobId = null) {
             return job;
         }
 
+        broadcastJobState(job);
         startWorkers(job);
         return job;
     })();
@@ -2037,14 +2775,20 @@ async function stopJob(jobId = null) {
             clearTimeout(job.broadcastTimeoutId);
             job.broadcastTimeoutId = null;
         }
+        broadcastJobState(job);
 
         abortJobWorkers(job, "Stopped by user");
         if (job.poolPromise) {
             await job.poolPromise.catch(() => {});
         }
 
-        if (swarmEnabled && typeof cleanupSwarm === "function") {
-            cleanupSwarm();
+        if (job.exportObjectUrl) {
+            await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+            job.exportObjectUrl = null;
+        }
+        if (job.exportDownloadId !== null && job.exportDownloadId !== undefined) {
+            exportDownloadMap.delete(job.exportDownloadId);
+            job.exportDownloadId = null;
         }
 
         job.results = [];
@@ -2056,6 +2800,7 @@ async function stopJob(jobId = null) {
         job.status = "stopped";
 
         await clearCheckpoint(job.id);
+        broadcastJobState(job);
         if (activeJobId === job.id) {
             const nextActive = Array.from(downloadJobs.values()).find(
                 j => j.id !== job.id && (j.status === "downloading" || j.status === "paused")
@@ -2075,13 +2820,18 @@ async function stopJob(jobId = null) {
 async function finalizeJobExportSuccess(job) {
     if (!job || job.status === "stopped" || job.status === "completed") return;
 
+    if (job.exportDownloadId !== null && job.exportDownloadId !== undefined) {
+        exportDownloadMap.delete(job.exportDownloadId);
+    }
+    if (job.exportObjectUrl) {
+        await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+        job.exportObjectUrl = null;
+    }
+
     job.status = "completed";
     job.isDownloading = false;
     job.downloadCompleted = true;
-
-    if (swarmEnabled && typeof cleanupSwarm === "function") {
-        cleanupSwarm();
-    }
+    job.exportDownloadId = null;
 
     await deleteJobFromDB(job.id).catch(err => {
         console.error(`[IDB] Cleanup after export failed for ${job.id}:`, err);
@@ -2093,12 +2843,17 @@ async function finalizeJobExportSuccess(job) {
         job.broadcastTimeoutId = null;
     }
 
-    chrome.runtime.sendMessage({
-        action: "downloadComplete",
-        downloadId: job.id,
-        totalMB: (job.totalBytes / (1024 * 1024)).toFixed(2),
-        downloadedMB: (job.globalDownloadedBytes / (1024 * 1024)).toFixed(2)
-    }).catch(() => {});
+    broadcastJobState(job);
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        chrome.runtime.sendMessage({
+            action: "downloadComplete",
+            downloadId: job.id,
+            totalMB: (job.totalBytes / (1024 * 1024)).toFixed(2),
+            downloadedMB: (job.globalDownloadedBytes / (1024 * 1024)).toFixed(2),
+            sha256: job.computedSha256 || null,
+            integrityStatus: job.integrityStatus || "structural_only"
+        }).catch(() => {});
+    }
 
     setTimeout(() => {
         job.results = [];
@@ -2108,66 +2863,698 @@ async function finalizeJobExportSuccess(job) {
     }, 2000);
 }
 
+// ==================== STREAMING SHA-256 & INTEGRITY VALIDATION ====================
+const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]);
+
+class StreamingSha256 {
+    constructor() {
+        this.state = new Uint32Array([
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+        ]);
+        this.buffer = new Uint8Array(64);
+        this.bufferLen = 0;
+        this.totalBytes = 0n;
+        this.w = new Uint32Array(64);
+        this.finalized = false;
+    }
+
+    _compress(block, offset) {
+        const w = this.w;
+        for (let i = 0; i < 16; i++) {
+            const j = offset + i * 4;
+            w[i] = ((block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3]) >>> 0;
+        }
+        for (let i = 16; i < 64; i++) {
+            const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+            const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+        }
+
+        let [a, b, c, d, e, f, g, h] = this.state;
+        for (let i = 0; i < 64; i++) {
+            const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+            const ch = (e & f) ^ (~e & g);
+            const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+            const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const temp2 = (S0 + maj) >>> 0;
+
+            h = g;
+            g = f;
+            f = e;
+            e = (d + temp1) >>> 0;
+            d = c;
+            c = b;
+            b = a;
+            a = (temp1 + temp2) >>> 0;
+        }
+
+        this.state[0] = (this.state[0] + a) >>> 0;
+        this.state[1] = (this.state[1] + b) >>> 0;
+        this.state[2] = (this.state[2] + c) >>> 0;
+        this.state[3] = (this.state[3] + d) >>> 0;
+        this.state[4] = (this.state[4] + e) >>> 0;
+        this.state[5] = (this.state[5] + f) >>> 0;
+        this.state[6] = (this.state[6] + g) >>> 0;
+        this.state[7] = (this.state[7] + h) >>> 0;
+    }
+
+    update(input) {
+        if (this.finalized) {
+            throw new Error("StreamingSha256 already finalized");
+        }
+        const data = input instanceof Uint8Array ? input : new Uint8Array(input);
+        if (data.length === 0) return this;
+
+        this.totalBytes += BigInt(data.length);
+        let offset = 0;
+
+        if (this.bufferLen > 0) {
+            const needed = 64 - this.bufferLen;
+            if (data.length < needed) {
+                this.buffer.set(data, this.bufferLen);
+                this.bufferLen += data.length;
+                return this;
+            }
+            this.buffer.set(data.subarray(0, needed), this.bufferLen);
+            this._compress(this.buffer, 0);
+            this.bufferLen = 0;
+            offset = needed;
+        }
+
+        while (offset + 64 <= data.length) {
+            this._compress(data, offset);
+            offset += 64;
+        }
+
+        if (offset < data.length) {
+            const rem = data.subarray(offset);
+            this.buffer.set(rem, 0);
+            this.bufferLen = rem.length;
+        }
+        return this;
+    }
+
+    digestHex() {
+        if (!this.finalized) {
+            this.finalized = true;
+            const totalBits = this.totalBytes * 8n;
+            this.buffer[this.bufferLen++] = 0x80;
+
+            if (this.bufferLen > 56) {
+                this.buffer.fill(0, this.bufferLen, 64);
+                this._compress(this.buffer, 0);
+                this.bufferLen = 0;
+            }
+
+            this.buffer.fill(0, this.bufferLen, 56);
+            const view = new DataView(this.buffer.buffer, this.buffer.byteOffset, 64);
+            const highBits = Number((totalBits >> 32n) & 0xffffffffn);
+            const lowBits = Number(totalBits & 0xffffffffn);
+            view.setUint32(56, highBits, false);
+            view.setUint32(60, lowBits, false);
+            this._compress(this.buffer, 0);
+        }
+
+        let hex = "";
+        for (let i = 0; i < 8; i++) {
+            hex += this.state[i].toString(16).padStart(8, "0");
+        }
+        return hex;
+    }
+}
+
+async function computeChunksSha256(validChunks, totalBytes) {
+    if (totalBytes === 0) {
+        return EMPTY_SHA256;
+    }
+    const hasher = new StreamingSha256();
+    for (const chunk of validChunks) {
+        const blob = chunk.payload;
+        let offset = 0;
+        while (offset < blob.size) {
+            const sliceEnd = Math.min(offset + HASH_SLICE_BYTES, blob.size);
+            const buf = await blob.slice(offset, sliceEnd).arrayBuffer();
+            hasher.update(new Uint8Array(buf));
+            offset = sliceEnd;
+        }
+    }
+    return hasher.digestHex();
+}
+
+async function validateChunksForReconstruction(job, rawRecords) {
+    if (!job || !job.id) {
+        return { ok: false, reason: "Invalid download job for reconstruction", validChunks: [], missingRanges: [] };
+    }
+    if (!Number.isSafeInteger(job.totalBytes) || job.totalBytes < 0) {
+        return { ok: false, reason: `Invalid total file size (${job.totalBytes})`, validChunks: [], missingRanges: [] };
+    }
+
+    const records = Array.isArray(rawRecords) ? rawRecords : [];
+
+    if (job.totalBytes === 0) {
+        if (records.length > 0) {
+            return {
+                ok: false,
+                reason: `Integrity error: found ${records.length} unexpected chunk(s) for zero-byte file`,
+                validChunks: [],
+                missingRanges: []
+            };
+        }
+        return { ok: true, validChunks: [], totalReconstructedBytes: 0, missingRanges: [] };
+    }
+
+    if (records.length === 0) {
+        const missingRanges = computeMissingChunkRanges(job.totalBytes, job.chunkSize, [], job.chunkQueue);
+        return {
+            ok: false,
+            reason: "Cannot reconstruct file: no chunks found in IndexedDB",
+            validChunks: [],
+            missingRanges
+        };
+    }
+
+    const parsed = [];
+    for (const rec of records) {
+        if (!rec || rec.downloadId !== job.id) {
+            return {
+                ok: false,
+                reason: `Integrity error: chunk ${rec?.chunkId || "unknown"} belongs to job "${rec?.downloadId}" instead of "${job.id}"`,
+                validChunks: [],
+                missingRanges: []
+            };
+        }
+        if (rec.status && rec.status !== "completed" && rec.status !== "partial") {
+            return {
+                ok: false,
+                reason: `Integrity error: chunk ${rec.chunkId || rec.start} has invalid status "${rec.status}"`,
+                validChunks: [],
+                missingRanges: []
+            };
+        }
+
+        const { start, end } = rec;
+        if (
+            !Number.isSafeInteger(start) ||
+            !Number.isSafeInteger(end) ||
+            start < 0 ||
+            end < start ||
+            end >= job.totalBytes
+        ) {
+            return {
+                ok: false,
+                reason: `Integrity error: chunk ${rec.chunkId || "unknown"} has out-of-bounds byte range [${start}, ${end}] for ${job.totalBytes}-byte file`,
+                validChunks: [],
+                missingRanges: []
+            };
+        }
+
+        const blob = await normalizeChunkPayload(rec.payload);
+        if (!blob) {
+            return {
+                ok: false,
+                reason: `Integrity error: chunk ${start}-${end} has missing or invalid Blob payload`,
+                validChunks: [],
+                missingRanges: []
+            };
+        }
+
+        const expectedLen = end - start + 1;
+        if (blob.size !== expectedLen) {
+            return {
+                ok: false,
+                reason: `Integrity error: chunk ${start}-${end} payload length ${blob.size} does not match expected ${expectedLen}`,
+                validChunks: [],
+                missingRanges: []
+            };
+        }
+        if (rec.receivedBytes !== undefined && rec.receivedBytes !== expectedLen) {
+            return {
+                ok: false,
+                reason: `Integrity error: chunk ${start}-${end} recorded size ${rec.receivedBytes} does not match expected ${expectedLen}`,
+                validChunks: [],
+                missingRanges: []
+            };
+        }
+
+        parsed.push({
+            chunkId: rec.chunkId || makeChunkId(job.id, start),
+            downloadId: job.id,
+            start,
+            end,
+            receivedBytes: expectedLen,
+            payload: blob,
+            status: rec.status || "completed",
+            retryCount: rec.retryCount || 0,
+            updatedAt: rec.updatedAt || 0
+        });
+    }
+
+    parsed.sort((a, b) => (a.start - b.start) || (a.end - b.end));
+
+    let expectedOffset = 0;
+    let prev = null;
+    for (const chunk of parsed) {
+        if (chunk.start < expectedOffset) {
+            if (prev && chunk.start === prev.start && chunk.end === prev.end) {
+                return {
+                    ok: false,
+                    reason: `Integrity error: duplicate chunk detected for range ${chunk.start}-${chunk.end}`,
+                    validChunks: parsed,
+                    missingRanges: []
+                };
+            }
+            return {
+                ok: false,
+                reason: `Integrity error: overlapping chunk detected at ${chunk.start}-${chunk.end} (previous ended at ${expectedOffset - 1})`,
+                validChunks: parsed,
+                missingRanges: []
+            };
+        }
+
+        if (chunk.start > expectedOffset) {
+            const missingRanges = computeMissingChunkRanges(job.totalBytes, job.chunkSize, parsed, job.chunkQueue);
+            return {
+                ok: false,
+                reason: `Integrity error: missing byte range ${expectedOffset}-${chunk.start - 1}`,
+                validChunks: parsed,
+                missingRanges
+            };
+        }
+
+        expectedOffset = chunk.end + 1;
+        prev = chunk;
+    }
+
+    if (expectedOffset !== job.totalBytes) {
+        const missingRanges = computeMissingChunkRanges(job.totalBytes, job.chunkSize, parsed, job.chunkQueue);
+        return {
+            ok: false,
+            reason: `Total reconstructed size mismatch: expected ${job.totalBytes} bytes, got ${expectedOffset} bytes`,
+            validChunks: parsed,
+            missingRanges
+        };
+    }
+
+    return {
+        ok: true,
+        validChunks: parsed,
+        totalReconstructedBytes: expectedOffset,
+        missingRanges: []
+    };
+}
+
+async function verifyReconstructionIntegrity(job, rawRecords) {
+    const structural = await validateChunksForReconstruction(job, rawRecords);
+    if (!structural.ok) {
+        return {
+            ...structural,
+            computedSha256: null,
+            integrityStatus: "structural_failed"
+        };
+    }
+
+    const expectedSha256 = normalizeSha256(job.expectedSha256);
+    if (expectedSha256 && !isValidSha256Hex(expectedSha256)) {
+        return {
+            ok: false,
+            reason: `Invalid expected SHA-256 format: "${expectedSha256}"`,
+            validChunks: structural.validChunks,
+            missingRanges: [],
+            computedSha256: null,
+            integrityStatus: "checksum_invalid"
+        };
+    }
+
+    let computedSha256 = null;
+    if (expectedSha256 || job.totalBytes <= MAX_AUTO_SHA256_BYTES) {
+        computedSha256 = await computeChunksSha256(structural.validChunks, job.totalBytes);
+    }
+
+    if (expectedSha256) {
+        if (computedSha256 !== expectedSha256) {
+            return {
+                ok: false,
+                reason: `SHA-256 checksum mismatch: expected ${expectedSha256}, got ${computedSha256}`,
+                validChunks: structural.validChunks,
+                missingRanges: [],
+                computedSha256,
+                integrityStatus: "checksum_mismatch"
+            };
+        }
+        return {
+            ok: true,
+            validChunks: structural.validChunks,
+            totalReconstructedBytes: structural.totalReconstructedBytes,
+            missingRanges: [],
+            computedSha256,
+            integrityStatus: "verified_checksum"
+        };
+    }
+
+    return {
+        ok: true,
+        validChunks: structural.validChunks,
+        totalReconstructedBytes: structural.totalReconstructedBytes,
+        missingRanges: [],
+        computedSha256,
+        integrityStatus: "structural_only"
+    };
+}
+
+// ==================== OFFSCREEN MV3 BLOB EXPORT HELPERS ====================
+async function hasOffscreenDocument() {
+    if (typeof chrome === "undefined" || !chrome.runtime) return false;
+    const offscreenUrl = chrome.runtime.getURL ? chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH) : OFFSCREEN_DOCUMENT_PATH;
+    if (typeof chrome.runtime.getContexts === "function") {
+        const contexts = await chrome.runtime.getContexts({
+            contextTypes: ["OFFSCREEN_DOCUMENT"],
+            documentUrls: [offscreenUrl]
+        });
+        return Array.isArray(contexts) && contexts.length > 0;
+    }
+    if (typeof self !== "undefined" && self.clients?.matchAll) {
+        const allClients = await self.clients.matchAll({ includeUncontrolled: true });
+        return allClients.some(c => c.url === offscreenUrl || c.url?.endsWith(`/${OFFSCREEN_DOCUMENT_PATH}`));
+    }
+    return false;
+}
+
+async function ensureOffscreenDocument() {
+    if (typeof chrome === "undefined" || !chrome.offscreen?.createDocument) {
+        throw new Error("chrome.offscreen API is unavailable");
+    }
+    if (offscreenCreatingPromise) {
+        return offscreenCreatingPromise;
+    }
+    if (await hasOffscreenDocument()) {
+        return;
+    }
+
+    offscreenCreatingPromise = (async () => {
+        try {
+            if (await hasOffscreenDocument()) return;
+            await chrome.offscreen.createDocument({
+                url: OFFSCREEN_DOCUMENT_PATH,
+                reasons: ["BLOBS"],
+                justification: "Reconstruct IndexedDB chunk Blobs into an Object URL for MV3 file export"
+            });
+        } catch (err) {
+            const msg = err?.message || String(err);
+            // Ignore race if an offscreen document already exists
+            if (!/single offscreen document/i.test(msg)) {
+                throw err;
+            }
+        } finally {
+            offscreenCreatingPromise = null;
+        }
+    })();
+
+    return offscreenCreatingPromise;
+}
+
+function sendOffscreenMessage(payload) {
+    return new Promise((resolve, reject) => {
+        try {
+            chrome.runtime.sendMessage(payload, (response) => {
+                const lastErr = chrome.runtime.lastError;
+                if (lastErr) {
+                    reject(new Error(lastErr.message || "Offscreen message failed"));
+                    return;
+                }
+                resolve(response);
+            });
+        } catch (err) {
+            reject(err);
+        }
+    });
+}
+
+async function createExportObjectUrlForJob(job, validChunks) {
+    const mimeType = (typeof job.mimeType === "string" && job.mimeType.trim())
+        ? job.mimeType.trim()
+        : "application/octet-stream";
+
+    if (typeof chrome !== "undefined" && chrome.offscreen?.createDocument && chrome.runtime?.sendMessage) {
+        await ensureOffscreenDocument();
+        const res = await sendOffscreenMessage({
+            target: "offscreen",
+            action: "createExportObjectUrl",
+            downloadId: job.id,
+            mimeType,
+            totalBytes: job.totalBytes,
+            chunkIds: validChunks.map(c => c.chunkId)
+        });
+        if (!res || !res.ok || typeof res.objectUrl !== "string" || !res.objectUrl) {
+            throw new Error(res?.error || "Offscreen document failed to create export Object URL");
+        }
+        if (res.size !== undefined && res.size !== job.totalBytes) {
+            await revokeExportObjectUrl(res.objectUrl, true).catch(() => {});
+            throw new Error(`Offscreen Blob size mismatch (${res.size} vs ${job.totalBytes})`);
+        }
+        return { objectUrl: res.objectUrl, viaOffscreen: true };
+    }
+
+    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blobs = validChunks.map(c => c.payload);
+        const finalBlob = new Blob(blobs, { type: mimeType });
+        if (finalBlob.size !== job.totalBytes) {
+            throw new Error(`Reconstructed Blob size mismatch (${finalBlob.size} vs ${job.totalBytes})`);
+        }
+        const objectUrl = URL.createObjectURL(finalBlob);
+        if (typeof objectUrl !== "string" || !objectUrl) {
+            throw new Error("URL.createObjectURL returned an empty URL");
+        }
+        return { objectUrl, viaOffscreen: false };
+    }
+
+    throw new Error("No MV3-compatible Blob/ObjectURL export mechanism available");
+}
+
+async function revokeExportObjectUrl(objectUrl, viaOffscreen = null) {
+    if (typeof objectUrl !== "string" || !objectUrl) return;
+    if (viaOffscreen !== false && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        try {
+            if (await hasOffscreenDocument()) {
+                await sendOffscreenMessage({
+                    target: "offscreen",
+                    action: "revokeExportObjectUrl",
+                    objectUrl
+                });
+            }
+        } catch (_) {}
+    }
+    if (viaOffscreen !== true && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        try {
+            URL.revokeObjectURL(objectUrl);
+        } catch (_) {}
+    }
+}
+
+function prunePendingExportEvents() {
+    const cutoff = Date.now() - 60000;
+    for (const [id, ev] of pendingExportStateEvents.entries()) {
+        if (!ev || ev.timestamp < cutoff) {
+            pendingExportStateEvents.delete(id);
+        }
+    }
+    while (pendingExportStateEvents.size > 100) {
+        const oldestKey = pendingExportStateEvents.keys().next().value;
+        pendingExportStateEvents.delete(oldestKey);
+    }
+}
+
+async function processExportDownloadTerminalState(exportDownloadId, state, errorReason = null) {
+    const jobId = exportDownloadMap.get(exportDownloadId);
+    if (!jobId) return false;
+
+    exportDownloadMap.delete(exportDownloadId);
+    const job = downloadJobs.get(jobId);
+
+    if (state === "complete") {
+        if (job) {
+            await finalizeJobExportSuccess(job);
+        } else {
+            await deleteJobFromDB(jobId).catch(() => {});
+        }
+        return true;
+    }
+
+    if (state === "interrupted") {
+        if (job) {
+            if (job.exportObjectUrl) {
+                await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+                job.exportObjectUrl = null;
+            }
+            job.exportDownloadId = null;
+            await failJob(job, `Export interrupted: ${errorReason || "user cancelled"}`);
+        }
+        return true;
+    }
+
+    return false;
+}
+
+async function handleDownloadChanged(delta) {
+    if (!delta || delta.id === undefined || delta.id === null) return;
+    const state = delta.state?.current;
+    if (state !== "complete" && state !== "interrupted") return;
+
+    if (recoveryPromise) {
+        await recoveryPromise.catch(() => {});
+    }
+
+    if (!exportDownloadMap.has(delta.id)) {
+        let matchedJob = Array.from(downloadJobs.values()).find(j => j.exportDownloadId === delta.id) || null;
+        if (!matchedJob) {
+            try {
+                const persistedJobs = await getAllJobsFromDB();
+                const rec = persistedJobs.find(j => j.exportDownloadId === delta.id && j.status === "exporting");
+                if (rec) {
+                    await restoreCheckpoint().catch(() => {});
+                    matchedJob = downloadJobs.get(rec.id) || null;
+                }
+            } catch (_) {}
+        }
+
+        if (!exportDownloadMap.has(delta.id) && matchedJob) {
+            exportDownloadMap.set(delta.id, matchedJob.id);
+        }
+
+        if (!exportDownloadMap.has(delta.id)) {
+            prunePendingExportEvents();
+            pendingExportStateEvents.set(delta.id, {
+                state,
+                error: delta.error?.current || null,
+                timestamp: Date.now()
+            });
+            return;
+        }
+    }
+
+    await processExportDownloadTerminalState(delta.id, state, delta.error?.current || null);
+}
+
 async function mergeChunks(job) {
-    if (!job || job.status !== "downloading") return;
-
-    job.status = "exporting";
-    await saveJobToDB(job).catch(() => {});
-
-    let rawRecords;
-    try {
-        rawRecords = await getJobChunksFromDB(job.id);
-    } catch (storageErr) {
-        const info = classifyStorageError(storageErr, "Failed to read persisted chunks for merge");
-        await failJob(job, info.message);
+    if (!job || !job.id) return;
+    if (exportLocks.has(job.id)) {
+        return exportLocks.get(job.id);
+    }
+    if (
+        job.status === "stopped" ||
+        job.status === "stopping" ||
+        job.status === "completed" ||
+        job.downloadCompleted ||
+        job.status === "exporting" ||
+        job.status !== "downloading"
+    ) {
         return;
     }
 
-    const { validChunks, corruptChunkIds } = await validateAndNormalizeJobChunks(
-        job.id,
-        job.totalBytes,
-        rawRecords
-    );
+    const exportTask = (async () => {
+        job.status = "exporting";
+        job.isDownloading = false;
+        job.isPaused = false;
+        broadcastJobState(job);
 
-    if (corruptChunkIds.length > 0) {
-        await deleteChunkRecordsByIds(corruptChunkIds).catch(() => {});
-    }
+        try {
+            await saveJobToDB(job);
+        } catch (storageErr) {
+            const info = classifyStorageError(storageErr, "Failed to persist exporting state");
+            await failJob(job, info.message);
+            return;
+        }
 
-    const missing = computeMissingChunkRanges(job.totalBytes, job.chunkSize, validChunks, job.chunkQueue);
-    if (missing.length > 0) {
-        // Missing or corrupt chunk detected — retain valid chunks and report error instead of exporting corrupt file
-        job.results = validChunks.map(c => ({ start: c.start, end: c.end, chunkId: c.chunkId, size: c.receivedBytes }));
-        job.completedBytes = validChunks.reduce((s, c) => s + c.receivedBytes, 0);
-        job.chunkQueue = missing;
-        recomputeJobDownloadedBytes(job);
-        await failJob(
-            job,
-            `Cannot reconstruct file: ${missing.length} missing or corrupt fragment(s) in storage`
-        );
-        return;
-    }
+        let rawRecords;
+        try {
+            rawRecords = await getJobChunksFromDB(job.id);
+        } catch (storageErr) {
+            const info = classifyStorageError(storageErr, "Failed to read persisted chunks for merge");
+            await failJob(job, info.message);
+            return;
+        }
 
-    const blobs = validChunks.map(c => c.payload);
-    const finalBlob = new Blob(blobs, { type: job.mimeType || "application/octet-stream" });
+        let integrity;
+        try {
+            integrity = await verifyReconstructionIntegrity(job, rawRecords);
+        } catch (hashErr) {
+            await failJob(job, `Integrity verification failed: ${hashErr.message}`);
+            return;
+        }
 
-    return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onloadend = async function () {
-            if (reader.error || !reader.result) {
-                await failJob(job, `File export encoding failed: ${reader.error?.message || "Empty result"}`);
-                resolve();
+        if (!integrity.ok) {
+            if (Array.isArray(integrity.validChunks) && integrity.validChunks.length > 0 && Array.isArray(integrity.missingRanges) && integrity.missingRanges.length > 0) {
+                job.results = integrity.validChunks.map(c => ({
+                    start: c.start,
+                    end: c.end,
+                    chunkId: c.chunkId,
+                    size: c.receivedBytes
+                }));
+                job.completedBytes = integrity.validChunks.reduce((s, c) => s + c.receivedBytes, 0);
+                job.chunkQueue = integrity.missingRanges;
+                recomputeJobDownloadedBytes(job);
+            }
+            // Retain IndexedDB data when integrity validation fails
+            await failJob(job, integrity.reason);
+            return;
+        }
+
+        job.computedSha256 = integrity.computedSha256;
+        job.integrityStatus = integrity.integrityStatus;
+
+        if (integrity.integrityStatus === "verified_checksum") {
+            console.log(`[Integrity][${job.id}] SHA-256 verified against expected checksum (${integrity.computedSha256})`);
+        } else {
+            console.log(
+                `[Integrity][${job.id}] Structural validation passed (${integrity.totalReconstructedBytes} bytes; ` +
+                `${integrity.computedSha256 ? `SHA-256: ${integrity.computedSha256}; ` : ""}no trusted original checksum available)`
+            );
+        }
+
+        let exportUrlInfo;
+        try {
+            exportUrlInfo = await createExportObjectUrlForJob(job, integrity.validChunks);
+        } catch (exportPrepErr) {
+            await failJob(job, `Blob/ObjectURL creation failed: ${exportPrepErr.message}`);
+            return;
+        }
+
+        job.exportObjectUrl = exportUrlInfo.objectUrl;
+        job.exportViaOffscreen = exportUrlInfo.viaOffscreen;
+        await saveJobToDB(job).catch(() => {});
+
+        const exportFilename = job.filename ? sanitizeFilename(job.filename) : "downloaded_file";
+
+        await new Promise((resolve) => {
+            if (typeof chrome === "undefined" || !chrome.downloads?.download) {
+                revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+                job.exportObjectUrl = null;
+                failJob(job, "chrome.downloads.download API is unavailable").then(resolve);
                 return;
             }
 
             try {
                 chrome.downloads.download({
-                    url: reader.result,
-                    filename: job.filename,
+                    url: exportUrlInfo.objectUrl,
+                    filename: exportFilename,
                     saveAs: true
                 }, async (exportDownloadId) => {
-                    const lastErr = chrome.runtime.lastError;
+                    const lastErr = chrome.runtime?.lastError;
                     if (lastErr || exportDownloadId === undefined || exportDownloadId === null) {
                         const errMsg = lastErr?.message || "File export cancelled or failed";
+                        await revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+                        job.exportObjectUrl = null;
+                        job.exportDownloadId = null;
                         await failJob(job, errMsg);
                         resolve();
                         return;
@@ -2177,51 +3564,154 @@ async function mergeChunks(job) {
                     exportDownloadMap.set(exportDownloadId, job.id);
                     await saveJobToDB(job).catch(() => {});
 
-                    // Check immediate completion in case download finished synchronously
-                    try {
-                        const items = await chrome.downloads.search({ id: exportDownloadId });
-                        if (items?.length && items[0].state === "complete") {
-                            exportDownloadMap.delete(exportDownloadId);
-                            await finalizeJobExportSuccess(job);
-                        } else if (items?.length && items[0].state === "interrupted") {
-                            exportDownloadMap.delete(exportDownloadId);
-                            await failJob(job, `Export interrupted: ${items[0].error || "unknown"}`);
-                        }
-                    } catch (_) {}
+                    // Handle rare race where onChanged already fired before download() callback returned
+                    if (pendingExportStateEvents.has(exportDownloadId)) {
+                        const earlyEvent = pendingExportStateEvents.get(exportDownloadId);
+                        pendingExportStateEvents.delete(exportDownloadId);
+                        await processExportDownloadTerminalState(exportDownloadId, earlyEvent.state, earlyEvent.error);
+                    }
                     resolve();
                 });
             } catch (dlErr) {
-                await failJob(job, `chrome.downloads.download failed: ${dlErr.message}`);
-                resolve();
+                revokeExportObjectUrl(job.exportObjectUrl, job.exportViaOffscreen).catch(() => {});
+                job.exportObjectUrl = null;
+                job.exportDownloadId = null;
+                failJob(job, `chrome.downloads.download failed: ${dlErr.message}`).then(resolve);
             }
-        };
-        reader.readAsDataURL(finalBlob);
-    });
+        });
+    })();
+
+    exportLocks.set(job.id, exportTask);
+    job.exportPromise = exportTask;
+    try {
+        await exportTask;
+    } finally {
+        if (exportLocks.get(job.id) === exportTask) {
+            exportLocks.delete(job.id);
+        }
+        if (job.exportPromise === exportTask) {
+            job.exportPromise = null;
+        }
+    }
 }
 
-if (chrome.downloads?.onChanged?.addListener) {
-    chrome.downloads.onChanged.addListener(async (delta) => {
-        if (!delta || !delta.id || !exportDownloadMap.has(delta.id)) return;
-        const jobId = exportDownloadMap.get(delta.id);
-        const job = downloadJobs.get(jobId);
+async function retryExport(jobId) {
+    if (typeof jobId !== "string" || !jobId.trim()) {
+        return null;
+    }
+    const normalizedId = jobId.trim();
+    if (retryLocks.has(normalizedId)) {
+        return retryLocks.get(normalizedId);
+    }
 
-        if (delta.state?.current === "complete") {
-            exportDownloadMap.delete(delta.id);
-            if (job) {
-                await finalizeJobExportSuccess(job);
-            } else {
-                await deleteJobFromDB(jobId).catch(() => {});
-            }
-        } else if (delta.state?.current === "interrupted") {
-            exportDownloadMap.delete(delta.id);
-            if (job) {
-                await failJob(job, `Export interrupted: ${delta.error?.current || "user cancelled"}`);
-            }
+    const job = downloadJobs.get(normalizedId);
+    if (!job) return null;
+    if (job.status === "completed" || job.downloadCompleted || job.status === "exporting") {
+        return job;
+    }
+    if (job.status !== "error") {
+        return job;
+    }
+    if (Array.isArray(job.chunkQueue) && job.chunkQueue.length > 0) {
+        return job;
+    }
+
+    const retryTask = (async () => {
+        job.status = "downloading";
+        job.errorMessage = null;
+        job.isDownloading = false;
+        job.isPaused = false;
+        await mergeChunks(job);
+        return job;
+    })();
+
+    retryLocks.set(normalizedId, retryTask);
+    try {
+        return await retryTask;
+    } finally {
+        if (retryLocks.get(normalizedId) === retryTask) {
+            retryLocks.delete(normalizedId);
         }
-    });
+    }
+}
+
+async function handleRetryExportMessage(message) {
+    const rawId = message?.downloadId !== undefined ? message.downloadId : message?.jobId;
+    if (typeof rawId !== "string" || !rawId.trim()) {
+        return { ok: false, error: "Invalid or missing download job ID" };
+    }
+    const jobId = rawId.trim();
+
+    await waitForStartupRecovery();
+
+    const job = downloadJobs.get(jobId);
+    if (!job) {
+        return { ok: false, downloadId: jobId, error: `Download job "${jobId}" not found` };
+    }
+
+    if (retryLocks.has(jobId) || exportLocks.has(jobId) || job.status === "exporting") {
+        return {
+            ok: false,
+            downloadId: jobId,
+            status: job.status,
+            error: "Export retry is already in progress for this download"
+        };
+    }
+
+    if (job.downloadCompleted || job.status === "completed") {
+        return {
+            ok: false,
+            downloadId: jobId,
+            status: job.status,
+            error: "Download is already completed"
+        };
+    }
+
+    if (job.status !== "error") {
+        return {
+            ok: false,
+            downloadId: jobId,
+            status: job.status,
+            error: `Download job "${jobId}" is not in a retryable error state (status: ${job.status})`
+        };
+    }
+
+    if (Array.isArray(job.chunkQueue) && job.chunkQueue.length > 0) {
+        return {
+            ok: false,
+            downloadId: jobId,
+            status: job.status,
+            error: `Cannot retry export for "${jobId}": ${job.chunkQueue.length} chunk(s) incomplete`
+        };
+    }
+
+    try {
+        await retryExport(jobId);
+        if (job.status === "exporting" || job.status === "completed") {
+            return { ok: true, downloadId: job.id, status: job.status };
+        }
+        return {
+            ok: false,
+            downloadId: job.id,
+            status: job.status,
+            error: job.errorMessage || "Export retry failed"
+        };
+    } catch (err) {
+        return {
+            ok: false,
+            downloadId: jobId,
+            status: job.status,
+            error: err?.message || "Export retry failed"
+        };
+    }
+}
+
+if (typeof chrome !== "undefined" && chrome.downloads?.onChanged?.addListener) {
+    chrome.downloads.onChanged.addListener(handleDownloadChanged);
 }
 
 function openCenteredPopup() {
+    if (typeof chrome === "undefined" || !chrome.windows?.getLastFocused) return;
     if (isCreatingPopup) return; // Stop rapid-fire duplicate requests from Chrome startup
 
     // If we think a popup is already open, check if it actually still exists
@@ -2267,6 +3757,7 @@ function launchPopup() {
         });
     });
 }
+if (typeof chrome !== "undefined" && chrome.downloads?.onCreated?.addListener) {
 chrome.downloads.onCreated.addListener(async (downloadItem) => {
     if (!isEligibleDownload(downloadItem)) return;
 
@@ -2320,72 +3811,242 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
         }
     }
 });
+}
 
+async function handleControlMessage(action, message) {
+    const rawId = message?.downloadId !== undefined ? message.downloadId : message?.jobId;
+    if (typeof rawId !== "string" || !rawId.trim()) {
+        return { ok: false, error: "Invalid or missing download ID" };
+    }
+    const jobId = rawId.trim();
+
+    await waitForStartupRecovery();
+
+    const job = downloadJobs.get(jobId);
+    if (!job) {
+        return { ok: false, downloadId: jobId, error: `Download job "${jobId}" not found` };
+    }
+
+    if (action === "pause") {
+        if (job.pausePromise || job.status === "pausing") {
+            return { ok: false, downloadId: jobId, status: job.status, error: "Pause is already in progress" };
+        }
+        if (job.status !== "downloading") {
+            return { ok: false, downloadId: jobId, status: job.status, error: `Cannot pause download in "${job.status}" state` };
+        }
+        await pauseJob(jobId);
+        return {
+            ok: job.status === "paused",
+            downloadId: jobId,
+            status: job.status,
+            job: serializeJobSnapshot(job),
+            error: job.status === "error" ? job.errorMessage : undefined
+        };
+    }
+
+    if (action === "resume") {
+        if (job.resumePromise) {
+            return { ok: false, downloadId: jobId, status: job.status, error: "Resume is already in progress" };
+        }
+        if (job.status !== "paused") {
+            return { ok: false, downloadId: jobId, status: job.status, error: `Cannot resume download in "${job.status}" state` };
+        }
+        await resumeJob(jobId);
+        if (job.status === "error") {
+            return { ok: false, downloadId: jobId, status: job.status, error: job.errorMessage || "Resume failed", job: serializeJobSnapshot(job) };
+        }
+        return { ok: true, downloadId: jobId, status: job.status, job: serializeJobSnapshot(job) };
+    }
+
+    if (action === "stop") {
+        if (job.stopPromise || job.status === "stopping") {
+            return { ok: false, downloadId: jobId, status: job.status, error: "Stop is already in progress" };
+        }
+        if (job.status === "stopped") {
+            return { ok: false, downloadId: jobId, status: job.status, error: "Download is already stopped" };
+        }
+        await stopJob(jobId);
+        return { ok: true, downloadId: jobId, status: job.status, job: serializeJobSnapshot(job) };
+    }
+
+    return { ok: false, downloadId: jobId, error: `Unsupported action: ${action}` };
+}
+
+async function handleGetAllDownloadsMessage() {
+    await waitForStartupRecovery();
+    const downloads = Array.from(downloadJobs.values())
+        .map(serializeJobSnapshot)
+        .filter(Boolean)
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return {
+        ok: true,
+        downloads,
+        schedulingMode: defaultSchedulingMode,
+        swarm: getSwarmAvailability()
+    };
+}
+
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage?.addListener) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    const job = getTargetJob(message);
+    if (!message || typeof message !== "object" || message.target === "offscreen") {
+        return false;
+    }
+
+    if (message.action === "getAllDownloads") {
+        handleGetAllDownloadsMessage()
+            .then((res) => sendResponse(res))
+            .catch((err) => sendResponse({ ok: false, downloads: [], schedulingMode: defaultSchedulingMode, swarm: getSwarmAvailability(), error: err?.message || "Failed to load downloads" }));
+        return true;
+    }
+
+    if (message.action === "setSchedulingMode") {
+        const requested = message.mode;
+        if (requested !== SCHEDULING_MODE_FIXED && requested !== SCHEDULING_MODE_SAFA) {
+            sendResponse({ ok: false, error: `Invalid scheduling mode: ${requested}` });
+            return false;
+        }
+        const mode = setDefaultSchedulingMode(requested);
+        sendResponse({ ok: true, schedulingMode: mode });
+        return false;
+    }
+
+    if (message.action === "retryExport") {
+        handleRetryExportMessage(message)
+            .then((res) => {
+                if (res && res.downloadId && downloadJobs.has(res.downloadId)) {
+                    res.job = serializeJobSnapshot(downloadJobs.get(res.downloadId));
+                }
+                sendResponse(res);
+            })
+            .catch((err) => sendResponse({ ok: false, error: err?.message || "Retry request failed" }));
+        return true;
+    }
+
+    if (message.action === "pause" || message.action === "resume" || message.action === "stop") {
+        handleControlMessage(message.action, message)
+            .then((res) => sendResponse(res))
+            .catch((err) => sendResponse({ ok: false, error: err?.message || `Failed to ${message.action} download` }));
+        return true;
+    }
 
     if (message.action === "getStatus") {
-        sendResponse({
-            downloadId: job ? job.id : null,
-            filename: job ? job.filename : null,
-            status: job ? job.status : "idle",
-            isDownloading: job ? job.isDownloading : false,
-            isPaused: job ? job.isPaused : false,
-            downloadCompleted: job ? job.downloadCompleted : false,
-            threads: job ? job.activeThreads : 4,
-            error: job ? job.errorMessage : null
-        });
+        waitForStartupRecovery().then(() => {
+            const job = getTargetJob(message);
+            sendResponse({
+                downloadId: job ? job.id : null,
+                filename: job ? job.filename : null,
+                status: job ? job.status : "idle",
+                isDownloading: job ? job.isDownloading : false,
+                isPaused: job ? job.isPaused : false,
+                downloadCompleted: job ? job.downloadCompleted : false,
+                threads: job ? job.activeThreads : 4,
+                error: job ? job.errorMessage : null,
+                job: job ? serializeJobSnapshot(job) : null
+            });
 
-        if (job && job.isDownloading && !job.isPaused) {
-            if (job.broadcastTimeoutId) {
-                clearTimeout(job.broadcastTimeoutId);
+            if (job && job.isDownloading && !job.isPaused && chrome.runtime?.sendMessage) {
+                if (job.broadcastTimeoutId) {
+                    clearTimeout(job.broadcastTimeoutId);
+                }
+
+                job.broadcastTimeoutId = setTimeout(() => {
+                    chrome.runtime.sendMessage({
+                        action: "downloadInfo",
+                        downloadId: job.id,
+                        filename: job.filename,
+                        supported: true,
+                        sizeMB: (job.totalBytes / (1024 * 1024)).toFixed(2),
+                        threads: job.activeThreads
+                    }).catch(() => {});
+                    broadcastProgress(job, true);
+                    job.broadcastTimeoutId = null;
+                }, 200);
             }
-
-            job.broadcastTimeoutId = setTimeout(() => {
-                chrome.runtime.sendMessage({
-                    action: "downloadInfo",
-                    downloadId: job.id,
-                    filename: job.filename,
-                    supported: true,
-                    sizeMB: (job.totalBytes / (1024 * 1024)).toFixed(2),
-                    threads: job.activeThreads
-                }).catch(() => {});
-                broadcastProgress(job, true);
-                job.broadcastTimeoutId = null;
-            }, 200);
-        }
-        return true;
-    }
-
-    if (message.action === "pause") {
-        pauseJob(message.downloadId).then((updated) => {
-            sendResponse({ ok: true, status: updated?.status || "idle" });
+        }).catch(() => {
+            sendResponse({ downloadId: null, status: "idle", isDownloading: false, isPaused: false, downloadCompleted: false });
         });
         return true;
     }
 
-    if (message.action === "resume") {
-        resumeJob(message.downloadId).then((updated) => {
-            sendResponse({ ok: true, status: updated?.status || "idle" });
-        });
-        return true;
-    }
-
-    if (message.action === "stop") {
-        stopJob(message.downloadId).then((updated) => {
-            sendResponse({ ok: true, status: updated?.status || "stopped" });
-        });
-        return true;
-    }
-
-    // ==================== SWARM: Get swarm statistics ====================
+    // ==================== SWARM: Get swarm availability ====================
     if (message.action === "getSwarmStats") {
-        const stats = (swarmEnabled && typeof getSwarmStats === "function")
-            ? getSwarmStats()
-            : { swarmEnabled: false };
-        sendResponse(stats);
+        sendResponse(getSwarmAvailability());
         return true;
     }
 
-    return true;
+    sendResponse({ ok: false, error: `Unknown action: ${message.action}` });
+    return false;
 });
+}
+
+async function waitForStartupRecovery() {
+    if (recoveryPromise) {
+        await recoveryPromise.catch(() => {});
+    }
+}
+
+export {
+    downloadJobs,
+    exportDownloadMap,
+    exportLocks,
+    retryLocks,
+    pendingExportStateEvents,
+    StreamingSha256,
+    computeChunksSha256,
+    validateChunksForReconstruction,
+    verifyReconstructionIntegrity,
+    createExportObjectUrlForJob,
+    revokeExportObjectUrl,
+    ensureOffscreenDocument,
+    hasOffscreenDocument,
+    mergeChunks,
+    retryExport,
+    handleRetryExportMessage,
+    handleControlMessage,
+    handleGetAllDownloadsMessage,
+    serializeJobSnapshot,
+    serializeSafaSnapshot,
+    getSwarmAvailability,
+    SCHEDULING_MODE_FIXED,
+    SCHEDULING_MODE_SAFA,
+    SAFA_DEFAULT_ALPHA,
+    setDefaultSchedulingMode,
+    getDefaultSchedulingMode,
+    createSafaState,
+    ensureSafaWorkerMetric,
+    updateWorkerThroughput,
+    computeSafaTargetCounts,
+    collectRemainingChunks,
+    releaseWorkerAssignedChunks,
+    rebalanceSafaAssignments,
+    acquireNextChunkForWorker,
+    finalizeJobExportSuccess,
+    handleDownloadChanged,
+    processExportDownloadTerminalState,
+    createDownloadJob,
+    initDownload,
+    pauseJob,
+    resumeJob,
+    stopJob,
+    failJob,
+    probeDownloadSupport,
+    validateFragmentResponse,
+    extractFilename,
+    sanitizeFilename,
+    createChunks,
+    computeMissingChunkRanges,
+    validateAndNormalizeJobChunks,
+    saveJobToDB,
+    saveChunkAndJobToDB,
+    getJobChunksFromDB,
+    getAllJobsFromDB,
+    deleteJobFromDB,
+    deleteChunkRecordsByIds,
+    clearJobChunksFromDB,
+    restoreCheckpoint,
+    attemptRestoreCheckpoint,
+    waitForStartupRecovery,
+    openFragmentDB,
+    resetDatabaseConnection,
+    makeChunkId
+};
